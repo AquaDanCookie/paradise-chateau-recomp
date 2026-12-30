@@ -77,8 +77,9 @@ pub fn seed(s: u64) {
 pub fn next() -> u32 {
     with(Pcg::next)
 }
+/// The global `randf()`. Unlike the generator class it uses a single draw.
 pub fn unit() -> f64 {
-    with(Pcg::single)
+    (next() as f32 / u32::MAX as f32) as f64
 }
 
 /// The `RandomNumberGenerator` class.

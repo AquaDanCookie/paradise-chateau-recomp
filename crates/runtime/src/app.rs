@@ -10,7 +10,7 @@ use crate::variant::{
     Vector3i, Vector4,
 };
 use crate::variant::{Variant::*, *};
-use crate::{audio, control, err, input, nav, physics3, render, resource, tween};
+use crate::{audio, control, err, input, menu, nav, physics3, render, resource, tween};
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{ContextApi, ContextAttributesBuilder, GlProfile, PossiblyCurrentContext, Version};
 use glutin::display::GetGlDisplay;
@@ -53,9 +53,14 @@ pub fn scripted() -> bool {
     thread_local!(static S: bool = std::env::var_os("PC_SCRIPT").is_some());
     S.with(|s| *s)
 }
+/// PC_REAL runs a script against the clock like a normal game, to measure speed.
+fn real() -> bool {
+    thread_local!(static S: bool = !scripted() || std::env::var_os("PC_REAL").is_some());
+    S.with(|s| *s)
+}
 /// Scripted runs skip drawing and timing unless PC_LIVE asks for the real pace.
 fn live() -> bool {
-    thread_local!(static S: bool = !scripted() || std::env::var_os("PC_LIVE").is_some());
+    thread_local!(static S: bool = real() || std::env::var_os("PC_LIVE").is_some());
     S.with(|s| *s)
 }
 
@@ -69,7 +74,9 @@ fn boot(o: &mut Program, pack: pc_format::Pack) -> Result<(), String> {
     input::setup();
     if scripted() {
         crate::rand::seed(1);
-        crate::set_ticks(0);
+        if !real() {
+            crate::set_ticks(0);
+        }
     }
     (o.init_statics)();
     let mut autos = vec![];
@@ -164,6 +171,28 @@ fn stage(physics: bool, delta: f64, script: Option<&mut Script>) {
     settle();
     tree().flush_deletes();
 }
+thread_local! {
+    /// Where the characters stood before the last game step.
+    static BEFORE: std::cell::RefCell<Vec<(u64, Vector3)>> = const { std::cell::RefCell::new(vec![]) };
+    /// How much of the current game step has passed on screen, or 1 to draw everything where it is.
+    static PART: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+fn remember() {
+    let nodes = tree().nodes();
+    let l = nodes.iter().filter(|n| n.alive() && n.is(N::CharacterBody3D));
+    let l = l.map(|n| (n.id, gp(n, N::global_position).vec3())).collect();
+    BEFORE.with(|b| *b.borrow_mut() = l);
+}
+/// How far behind its real place to draw a character. Jumps such as doors are never smoothed.
+pub fn lag(o: &Obj) -> Option<Vector3> {
+    let part = PART.with(|p| p.get());
+    if part >= 1.0 {
+        return None;
+    }
+    let old = BEFORE.with(|b| b.borrow().iter().find(|b| b.0 == o.id).map(|b| b.1))?;
+    let d = old - gp(o, N::global_position).vec3();
+    (d.length() < 0.5).then(|| d * (1.0 - part))
+}
 /// Advances the game by `delta` real seconds, running `steps` physics ticks.
 fn advance(delta: f64, steps: u32, script: Option<&mut Script>) {
     let t = tree();
@@ -172,6 +201,9 @@ fn advance(delta: f64, steps: u32, script: Option<&mut Script>) {
     let scale = t.time_scale.get();
     t.physics_delta.set(STEP * scale);
     for _ in 0..steps {
+        if real() {
+            remember();
+        }
         t.in_physics.set(true);
         t.physics_frames.set(t.physics_frames.get() + 1);
         if !t.paused.get() {
@@ -190,13 +222,18 @@ fn advance(delta: f64, steps: u32, script: Option<&mut Script>) {
 
 // Scripted runs
 
-thread_local! { static SNAP: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) }; static SIZE: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) }; }
+thread_local! { static SNAP: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) }; static SIZE: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) }; static MENU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local!(static START: Instant = Instant::now());
 struct Script {
     cmds: Vec<Vec<String>>,
     at: usize,
     wait: u32,
     sub: u32,
     spot: Vector2,
+    /// A picture to take once this frame is drawn. The script goes on right after it.
+    shot: Option<String>,
+    /// Real time to wait for, for runs against the clock.
+    until: Option<Instant>,
 }
 impl Script {
     fn new() -> Option<Self> {
@@ -211,6 +248,8 @@ impl Script {
             wait: 0,
             sub: 0,
             spot: Vector2::ZERO,
+            shot: None,
+            until: None,
         })
     }
     /// Runs commands until one needs another frame.
@@ -220,19 +259,29 @@ impl Script {
                 self.wait -= 1;
                 return;
             }
+            if self.until.is_some_and(|t| t > Instant::now()) {
+                return;
+            }
             let Some(c) = self.cmds.get(self.at).cloned() else { return };
             let f = |i: usize| c.get(i).map_or(0.0, |s| parse_float(s)) as f32;
             let s = |i: usize| c.get(i).cloned().unwrap_or_default();
             let mut next = true;
             match c[0].as_str() {
                 "wait" => self.wait = f(1) as u32,
+                "sleep" => self.until = Some(Instant::now() + std::time::Duration::from_secs_f32(f(1))),
+                "sample" => println!(
+                    "SAMPLE {} real {:.3} game {:.3} steps {} frames {} player {}",
+                    s(1),
+                    START.with(|t| t.elapsed().as_secs_f64()),
+                    tree().time.get(),
+                    tree().physics_frames.get(),
+                    tree().frames.get(),
+                    player().map_or(String::new(), |p| gp(&p, N::global_position).text())
+                ),
                 "shot" => {
-                    render::with(|r| r.frame());
-                    if let Some(i) = render::read_viewport(&root()) {
-                        if let Err(e) = crate::image::save_png(std::path::Path::new(&c[1]), i.w, i.h, &i.levels[0]) {
-                            err(&e);
-                        }
-                    }
+                    self.shot = Some(c[1].clone());
+                    self.at += 1;
+                    return;
                 }
                 "move" => motion(Vector2::new(f(1), f(2))),
                 "click" | "tap" | "at" | "node" => {
@@ -352,6 +401,17 @@ impl Script {
                 "window" => SNAP.with(|w| *w.borrow_mut() = Some(c[1].clone())),
                 "size" => SIZE.with(|w| w.set(Some((f(1) as u32, f(2) as u32)))),
                 "mode" => input::set_window_mode(f(1) as i64),
+                "seed" => crate::rand::seed(f(1) as u64),
+                "rand" => println!("RAND {}", crate::rand::next()),
+                "clock" => println!("CLOCK {} {}", tree().frames.get(), tree().time.get()),
+                "set" => {
+                    let mut o = menu::opts();
+                    if !o.set(&c[1], &c[2]) {
+                        println!("SET none {} {}", c[1], c[2]);
+                    }
+                    menu::set_opts(o);
+                }
+                "menu" => MENU.with(|m| m.set(true)),
                 "fps" => println!("FPS {}", tree().fps.get()),
                 "tree" => {
                     let mut o = String::new();
@@ -388,6 +448,9 @@ fn place(c: &[String]) -> Option<Vector2> {
     }
 }
 fn seek(q: &str) -> Option<Obj> {
+    if q.starts_with("res://") {
+        return resource::load(q);
+    }
     if let Some((a, b)) = q.split_once('/') {
         return callv(&seek(a)?, N::get_node_or_null, &[b.into()]).obj().cloned();
     }
@@ -398,6 +461,9 @@ fn seek(q: &str) -> Option<Obj> {
 fn word(x: &str) -> Variant {
     if x.starts_with("res://") {
         return crate::resource::load(x).into();
+    }
+    if let Some(n) = x.strip_prefix('@') {
+        return seek(n).into();
     }
     match x {
         "true" => Bool(true),
@@ -563,6 +629,14 @@ struct App {
     clip: Option<arboard::Clipboard>,
     error: Option<String>,
     touch: Option<u64>,
+    menu: Option<menu::Menu>,
+    /// The left button went down on the game rather than on the menu.
+    held: bool,
+    /// When the next frame is due under the FPS cap.
+    due: Option<Instant>,
+    vsync: Option<bool>,
+    /// The compositor paces frames, so the driver must not wait as well.
+    paced: bool,
 }
 
 struct Loading {
@@ -588,12 +662,16 @@ impl App {
                         .and_then(|i| Icon::from_rgba(i.levels[0].clone(), i.w as u32, i.h as u32).ok()),
                 );
                 boot(&mut self.program, f.pack)?;
+                if let Some(s) = &mut self.script {
+                    s.step();
+                }
                 let t = |b: &[u8]| -> Option<Obj> {
                     let o = new_object(N::ImageTexture);
                     resource::set_image(&o, crate::image::png(b).ok()?);
                     Some(o)
                 };
                 self.border = f.border.and_then(|(a, b)| t(&a).zip(t(&b)));
+                self.menu = Some(menu::Menu::new());
                 self.last = Instant::now();
                 return Ok(());
             }
@@ -613,13 +691,17 @@ impl App {
         }
         g.surface.swap_buffers(&g.ctx).map_err(|e| e.to_string())
     }
-    /// Where the 640x480 picture sits in the window: whole-number scaling when it fits.
+    /// Where the picture sits in the window: whole-number scaling of 640x480 when it fits, unless the player wants it
+    /// to fill the window.
     fn layout(&self) -> (i32, i32, (i32, i32, i32, i32), bool) {
         let s = self.gfx.as_ref().map_or((W as u32, H as u32).into(), |g| g.window.inner_size());
         let (w, h) = (s.width.max(1) as i32, s.height.max(1) as i32);
         let fit = (w as f32 / W as f32).min(h as f32 / H as f32);
-        let (k, smooth) = if fit >= 1.0 { (fit.floor(), false) } else { (fit, true) };
+        let k = if fit >= 1.0 && !menu::opts().fill { fit.floor() } else { fit };
         let (dw, dh) = ((W as f32 * k) as i32, (H as f32 * k) as i32);
+        menu::rescale(dh);
+        let rendered = (W as f32 * menu::scale()).round() as i32;
+        let smooth = dw % rendered != 0;
         (w, h, ((w - dw) / 2, (h - dh) / 2, dw, dh), smooth)
     }
     fn to_game(&self, x: f64, y: f64) -> Vector2 {
@@ -638,6 +720,10 @@ impl App {
         if scripted() {
             size = winit::dpi::LogicalSize::new(W as f64, H as f64);
         }
+        let size = match menu::opts().window {
+            (0, _) => winit::dpi::Size::from(size),
+            (w, h) => winit::dpi::PhysicalSize::new(w, h).into(),
+        };
         let attrs = Window::default_attributes()
             .with_title(TITLE)
             .with_inner_size(size)
@@ -668,15 +754,85 @@ impl App {
         };
         let ctx = ctx.make_current(&surface).map_err(|x| e(&x))?;
         // A hidden Wayland window never finishes a vsynced swap, so there winit's frame callbacks set the pace instead.
-        let free = scripted() || matches!(raw, winit::raw_window_handle::RawWindowHandle::Wayland(_));
-        let _ = surface
-            .set_swap_interval(&ctx, if free { SwapInterval::DontWait } else { SwapInterval::Wait(NonZeroU32::MIN) });
+        self.paced = matches!(raw, winit::raw_window_handle::RawWindowHandle::Wayland(_));
+        self.vsync = None;
         // SAFETY: function pointers come from the context made current above.
         let gl = unsafe { glow::Context::from_loader_function_cstr(|s| d.get_proc_address(s)) };
         render::install(gl)?;
         self.gfx = Some(Gfx { window, surface, ctx });
+        self.sync();
         self.last = Instant::now();
         Ok(())
+    }
+    /// Applies the vertical sync setting when it changed.
+    fn sync(&mut self) {
+        let on = menu::opts().vsync && !scripted();
+        if let Some(g) = self.gfx.as_ref().filter(|_| self.vsync != Some(on)) {
+            let wait = on && !self.paced;
+            let every = if wait { SwapInterval::Wait(NonZeroU32::MIN) } else { SwapInterval::DontWait };
+            let _ = g.surface.set_swap_interval(&g.ctx, every);
+            self.vsync = Some(on);
+        }
+    }
+    /// Lets the menu see an event first. True when the game must not get it.
+    fn offer(&mut self, ev: &WindowEvent) -> bool {
+        let Some(m) = &mut self.menu else { return false };
+        if let WindowEvent::KeyboardInput { event, .. } = ev {
+            let down = event.state == ElementState::Pressed;
+            let is = |k: NamedKey| event.logical_key == Key::Named(k);
+            if is(NamedKey::F1) || (is(NamedKey::Escape) && m.is_open()) {
+                if down && !event.repeat {
+                    if is(NamedKey::Escape) {
+                        m.escape();
+                    } else {
+                        m.toggle();
+                    }
+                    // The game must not keep a key held that is let go over the menu.
+                    input::release_all();
+                    if std::mem::take(&mut self.held) {
+                        button(self.cursor, 1, false);
+                    }
+                }
+                return true;
+            }
+        }
+        if !m.is_open() {
+            return false;
+        }
+        match ev {
+            WindowEvent::CursorMoved { position, .. } => {
+                m.mouse(position.x, position.y);
+                if m.wants_mouse() && !self.held {
+                    self.cursor = Vector2::splat(-1e9);
+                    return true;
+                }
+            }
+            WindowEvent::MouseInput { state, button: b, .. } => {
+                let i = match b {
+                    MouseButton::Left => 1,
+                    MouseButton::Right => 2,
+                    _ => 3,
+                };
+                m.button(i, *state == ElementState::Pressed);
+                return m.wants_mouse() && !self.held;
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                m.wheel(match delta {
+                    MouseScrollDelta::LineDelta(_, y) => *y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                });
+                return m.wants_mouse();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let down = event.state == ElementState::Pressed;
+                if let PhysicalKey::Code(k) = event.physical_key {
+                    m.key(k, down, event.text.as_deref());
+                }
+                return down && m.wants_keys() && event.logical_key != Key::Named(NamedKey::F11);
+            }
+            _ => {}
+        }
+        false
     }
     fn tick(&mut self, el: &ActiveEventLoop) {
         if self.loading.is_some() {
@@ -691,23 +847,28 @@ impl App {
         self.last = now;
         self.fps.1 += 1;
         if (now - self.fps.0).as_secs_f64() >= 1.0 {
-            tree().fps.set(self.fps.1 as f64);
+            tree().fps.set((self.fps.1 as f64 / (now - self.fps.0).as_secs_f64()).round());
             self.fps = (now, 0);
         }
-        if let Some(s) = &mut self.script {
+        if let Some(s) = self.script.as_mut().filter(|_| !real()) {
             crate::set_ticks(tree().frames.get() as i64 * 16667);
             if live() {
                 std::thread::sleep(std::time::Duration::from_secs_f64((STEP - dt).clamp(0.0, STEP)));
                 self.last = Instant::now();
             }
             advance(STEP, 1, Some(s));
+        } else if menu::opts().freeze && self.menu.as_ref().is_some_and(|m| m.is_open()) {
+            audio::update(dt);
         } else {
             let dt = dt.min(0.25);
             self.acc += dt;
             let n = ((self.acc / STEP) as i64).min(tree().max_steps.get().max(1));
             self.acc = (self.acc - n as f64 * STEP).min(STEP);
-            advance(dt, n as u32, None);
+            advance(dt, n as u32, self.script.as_mut());
+            let fast = menu::opts().smooth && tree().fps.get() > 63.0;
+            PART.with(|p| p.set(if fast { (self.acc / STEP) as f32 } else { 1.0 }));
         }
+        let (w, h, d, smooth) = self.layout();
         if self.cursor.x > -1e8 {
             control::refresh_hover(self.cursor);
         }
@@ -715,9 +876,27 @@ impl App {
             render::with(|r| r.frame());
         }
         native::frame_post_draw();
+        while let Some((s, file)) = self.script.as_mut().and_then(|s| s.shot.take().map(|f| (s, f))) {
+            render::with(|r| r.frame());
+            if let Some(i) = render::read_viewport(&root()) {
+                if let Err(e) = crate::image::save_png(std::path::Path::new(&file), i.w, i.h, &i.levels[0]) {
+                    err(&e);
+                }
+            }
+            s.step();
+        }
         settle();
-        let (w, h, d, smooth) = self.layout();
-        render::with(|r| r.present(w, h, d, smooth, self.border.as_ref()));
+        let border = self.border.as_ref().filter(|_| menu::opts().border);
+        render::with(|r| r.present(w, h, d, smooth, border));
+        if let Some(m) = &mut self.menu {
+            if MENU.with(|m| m.take()) {
+                m.toggle();
+            }
+            if let Some(s) = m.draw(w, h, tree().fps.get()).resize {
+                SIZE.with(|c| c.set(Some(s)));
+            }
+        }
+        self.sync();
         if let Some(f) = SNAP.with(|s| s.borrow_mut().take()) {
             let _ = crate::image::save_png(
                 std::path::Path::new(&f),
@@ -734,7 +913,7 @@ impl App {
                 }
             }
         }
-        if !scripted() {
+        if !scripted() && menu::opts().vsync {
             g.window.pre_present_notify();
         }
         if let Err(e) = g.surface.swap_buffers(&g.ctx) {
@@ -782,11 +961,19 @@ impl ApplicationHandler for App {
         }
     }
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(m) = &mut self.menu {
+            m.store();
+        }
         audio::close();
         self.gfx = None;
         self.clip = None;
     }
-    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if let Some(due) = self.due.filter(|d| *d > Instant::now()) {
+            el.set_control_flow(ControlFlow::WaitUntil(due));
+            return;
+        }
+        el.set_control_flow(ControlFlow::Wait);
         if let Some(g) = &self.gfx {
             g.window.request_redraw();
         }
@@ -800,13 +987,22 @@ impl ApplicationHandler for App {
                 self.loading = None;
                 el.exit();
             }
-            WindowEvent::RedrawRequested => self.tick(el),
+            WindowEvent::RedrawRequested => {
+                self.tick(el);
+                let cap = menu::opts().cap;
+                self.due = (cap > 0 && real()).then(|| {
+                    let (now, each) = (Instant::now(), std::time::Duration::from_secs_f64(1.0 / cap as f64));
+                    // Counting from the last due time keeps the average exact when a wake-up comes late.
+                    self.due.map_or(now, |d| d + each).max(now.checked_sub(each).unwrap_or(now))
+                });
+            }
             WindowEvent::Resized(s) => {
                 if let (Some(g), Some(w), Some(h)) = (&self.gfx, NonZeroU32::new(s.width), NonZeroU32::new(s.height)) {
                     g.surface.resize(&g.ctx, w, h);
                 }
             }
             _ if self.script.is_some() || self.loading.is_some() => {}
+            ref e if self.offer(e) => {}
             WindowEvent::Focused(false) => input::release_all(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = self.to_game(position.x, position.y);
@@ -819,6 +1015,9 @@ impl ApplicationHandler for App {
                     MouseButton::Middle => 3,
                     _ => return,
                 };
+                if i == 1 {
+                    self.held = state == ElementState::Pressed;
+                }
                 button(self.cursor, i, state == ElementState::Pressed);
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -877,6 +1076,9 @@ pub fn run(opts: Options) -> Result<(), String> {
     let el = EventLoop::new().map_err(|e| e.to_string())?;
     el.set_control_flow(ControlFlow::Wait);
     crate::files::set_user_dir(opts.user_dir);
+    if !scripted() {
+        menu::load();
+    }
     let progress = Arc::new(AtomicU32::new(0));
     let (tx, result) = channel();
     let (p, load) = (progress.clone(), opts.load);
@@ -899,6 +1101,11 @@ pub fn run(opts: Options) -> Result<(), String> {
         clip: None,
         error: None,
         touch: None,
+        menu: None,
+        held: false,
+        due: None,
+        vsync: None,
+        paced: false,
     };
     el.run_app(&mut a).map_err(|e| e.to_string())?;
     match a.error.take() {

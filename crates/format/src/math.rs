@@ -823,7 +823,8 @@ impl Mat4 {
         r
     }
     pub fn perspective(fov_y_deg: f32, aspect: f32, near: f32, far: f32) -> Self {
-        let f = 1.0 / (fov_y_deg.to_radians() * 0.5).tan();
+        let half = fov_y_deg / 2.0 * (std::f32::consts::PI / 180.0);
+        let f = half.cos() / half.sin();
         let d = far - near;
         Self([
             f / aspect,

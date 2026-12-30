@@ -26,6 +26,7 @@ pub fn handler(c: Name) -> Option<&'static Handler> {
             let a = o.p(N::autoplay).name();
             if !a.is_empty() && find_anim(o, a).is_some() {
                 play(o, a, 1.0, false);
+                started(o, &find_anim(o, a).unwrap());
             }
         }),
         process: Some(|o, d| {
@@ -240,20 +241,24 @@ impl Track {
                     (d + b[1] as f64, (b[0] + b[2]) as f64),
                     (d, b[0] as f64),
                 ];
-                let bz = |u: f64, f: &dyn Fn(usize) -> f64| {
+                let t = (t - x0) as f32;
+                let bz = |u: f32, f: &dyn Fn(usize) -> f32| {
                     let v = 1.0 - u;
-                    v * v * v * f(0) + 3.0 * v * v * u * f(1) + 3.0 * v * u * u * f(2) + u * u * u * f(3)
+                    f(0) * (v * v * v) + f(1) * (v * v) * u * 3.0 + f(2) * v * (u * u) * 3.0 + f(3) * (u * u * u)
                 };
-                let (mut lo, mut hi) = (0.0, 1.0);
-                for _ in 0..20 {
+                let (x, y) = (|i: usize| p[i].0 as f32, |i: usize| p[i].1 as f32);
+                let (mut lo, mut hi) = (0.0f32, 1.0f32);
+                for _ in 0..10 {
                     let m = (lo + hi) / 2.0;
-                    if bz(m, &|i| p[i].0) < t - x0 {
+                    if bz(m, &x) < t {
                         lo = m
                     } else {
                         hi = m
                     }
                 }
-                return Some(Float(bz(lo, &|i| p[i].1)));
+                let (a, b) = (bz(lo, &x), bz(hi, &x));
+                let (c, d) = (bz(lo, &y), bz(hi, &y));
+                return Some(Float((c + (d - c) * ((t - a) / (b - a))) as f64));
             }
             Keys::Method(_) => return None,
         };
@@ -269,19 +274,53 @@ impl Track {
         } else {
             return vals.get(i).cloned();
         };
-        let k = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+        let k = if t1 > t0 { (t - t0) as f32 / (t1 - t0) as f32 } else { 0.0 } as f64;
         let tr = self.trans.get(i).copied().unwrap_or(1.0) as f64;
-        Some(mix(
-            &vals[i],
-            &vals[next],
-            if tr == 0.0 {
-                0.0
-            } else if tr == 1.0 {
-                k
-            } else {
-                ease(k, tr)
-            },
-        ))
+        let k = if tr == 1.0 { k } else { ease(k, tr) as f32 as f64 };
+        if tr == 0.0 {
+            return vals.get(i).cloned();
+        }
+        if self.interp != 2 {
+            return Some(mix(&vals[i], &vals[next], k));
+        }
+        // Cubic: the curve also passes through the keys before and after this pair.
+        let (n, m) = (n as i64, i as i64);
+        let key = |k: i64| if looped { k.rem_euclid(n) } else { k.clamp(0, n - 1) };
+        let time = |k: i64| {
+            let laps = if looped { k.div_euclid(n) as f64 * len } else { 0.0 };
+            (laps + self.times[key(k) as usize] as f64 - t0) as f32 as f64
+        };
+        let val = |k: i64| &vals[key(k) as usize];
+        Some(cubic([val(m - 1), val(m), val(m + 1), val(m + 2)], k, [time(m - 1), time(m + 1), time(m + 2)]))
+    }
+}
+/// Barry-Goldman interpolation between the middle two values. Times are relative to the second value.
+fn cubic(v: [&Variant; 4], k: f64, [pre, to, post]: [f64; 3]) -> Variant {
+    let f = |a: f64, b: f64, c: f64, d: f64| {
+        let mix = |a: f64, b: f64, k: f64| a + (b - a) * k;
+        let or = |n: f64, d: f64, e: f64| if d == 0.0 { e } else { n / d };
+        let t = to * k;
+        let x = mix(a, b, or(t - pre, -pre, 0.0));
+        let y = mix(b, c, or(t, to, 0.5));
+        let z = mix(c, d, or(t - to, post - to, 1.0));
+        mix(mix(x, y, or(t - pre, to - pre, 0.0)), mix(y, z, or(t, post, 1.0)), or(t, to, 0.5))
+    };
+    let g = |a: f32, b: f32, c: f32, d: f32| f(a as f64, b as f64, c as f64, d as f64) as f32;
+    match v {
+        [Color(a), Color(b), Color(c), Color(d)] => {
+            Color::new(g(a.r, b.r, c.r, d.r), g(a.g, b.g, c.g, d.g), g(a.b, b.b, c.b, d.b), g(a.a, b.a, c.a, d.a))
+                .into()
+        }
+        [Vector2(a), Vector2(b), Vector2(c), Vector2(d)] => {
+            Vector2::new(g(a.x, b.x, c.x, d.x), g(a.y, b.y, c.y, d.y)).into()
+        }
+        [Vector3(a), Vector3(b), Vector3(c), Vector3(d)] => {
+            Vector3::new(g(a.x, b.x, c.x, d.x), g(a.y, b.y, c.y, d.y), g(a.z, b.z, c.z, d.z)).into()
+        }
+        [Float(_) | Int(_), Float(_) | Int(_), Float(_) | Int(_), Float(_) | Int(_)] => {
+            Float(f(v[0].float(), v[1].float(), v[2].float(), v[3].float()))
+        }
+        _ => mix(v[1], v[2], k),
     }
 }
 
@@ -410,6 +449,14 @@ fn advance_pos(a: &Obj, pos: f64, d: f64) -> (f64, bool, bool) {
         }
     }
 }
+/// Shows the first frame of an animation that was started but not processed yet, as the engine does before
+/// any seek. Without this the playhead would lose a frame.
+fn started(o: &Obj, a: &Obj) {
+    let p = o.ext::<Player>();
+    if p.on.get() && p.fresh.replace(false) {
+        apply(o, a, p.pos.get(), p.pos.get(), false);
+    }
+}
 fn step(o: &Obj, d: f64) {
     if !o.has_ext() {
         return;
@@ -420,7 +467,7 @@ fn step(o: &Obj, d: f64) {
     }
     let Some(a) = p.anim.borrow().clone() else { return };
     let prev = p.pos.get();
-    let d = if p.fresh.replace(false) { 0.0 } else { d * p.speed.get() * o.p(N::speed_scale).float() };
+    let d = if p.fresh.replace(false) { 0.0 } else { d * (p.speed.get() as f32 * o.pf(N::speed_scale)) as f64 };
     let (pos, done, wrapped) = advance_pos(&a, prev, d);
     p.pos.set(pos);
     let cur = p.cur.get();
@@ -497,18 +544,20 @@ fn player_call(o: &Obj, m: Name, a: &[Variant]) -> Option<Variant> {
             let t = a[0].float();
             let x = p.anim.borrow().clone();
             if let Some(x) = x {
-                let t = t.clamp(0.0, length(&x));
+                started(o, &x);
                 p.pos.set(t);
                 p.last.borrow_mut().clear();
                 if a.get(1).is_some_and(|v| v.truthy()) {
-                    apply(o, &x, t, t, true);
+                    step(o, 0.0);
                 }
-                p.fresh.set(true);
             }
             Nil
         }
         N::advance => {
-            p.fresh.set(false);
+            let x = p.anim.borrow().clone();
+            if let Some(x) = x {
+                started(o, &x);
+            }
             step(o, a[0].float());
             Nil
         }

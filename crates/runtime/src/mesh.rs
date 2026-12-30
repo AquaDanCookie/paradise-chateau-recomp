@@ -26,6 +26,8 @@ pub struct Surf {
     pub idx: Vec<u32>,
     pub mat: Option<Obj>,
     pub lines: bool,
+    /// Simplified index lists with the size of the detail each one drops, finest first.
+    pub lods: Vec<(f32, Vec<u32>)>,
 }
 impl Surf {
     pub fn aabb(&self) -> Aabb {
@@ -189,7 +191,7 @@ fn unpack(d: &Variant) -> Surf {
             if has(2) {
                 let a = nb + i * ns + 4;
                 let y = u16_(&vb, a + 2) * 2.0 - 1.0;
-                let t = oct(u16_(&vb, a), y.abs() * 0.5 + 0.5);
+                let t = oct(u16_(&vb, a), y.abs());
                 s.tan.push(Vector4::new(t.x, t.y, t.z, if y >= 0.0 { 1.0 } else { -1.0 }));
             }
         }
@@ -232,13 +234,21 @@ fn unpack(d: &Variant) -> Surf {
         }
     }
     let ni = g("index_count").int() as usize;
-    s.idx = if ni == 0 {
-        (0..n as u32).collect()
-    } else if n <= 1 << 16 {
-        ib.chunks_exact(2).take(ni).map(|c| u16::from_le_bytes([c[0], c[1]]) as u32).collect()
-    } else {
-        ib.chunks_exact(4).take(ni).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    let indices = |b: &[u8]| -> Vec<u32> {
+        if n <= 1 << 16 {
+            b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as u32).collect()
+        } else {
+            b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        }
     };
+    s.idx = if ni == 0 { (0..n as u32).collect() } else { indices(&ib) };
+    s.idx.truncate(if ni == 0 { n } else { ni });
+    let lods: Vec<Variant> = Some(g("lods")).filter(|l| !l.is_nil()).iter().flat_map(iter).collect();
+    for l in lods.chunks_exact(2) {
+        if let PackedByteArray(b) = &l[1] {
+            s.lods.push((l[0].f32(), indices(&b.borrow())));
+        }
+    }
     s
 }
 
@@ -880,6 +890,7 @@ fn from_arrays(a: &Variant) -> Surf {
         },
         mat: None,
         lines: false,
+        lods: vec![],
     }
 }
 fn add_surface(o: &Obj, s: &Surf, prim: i64) {

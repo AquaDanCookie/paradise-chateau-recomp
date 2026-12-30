@@ -37,6 +37,23 @@ the people who made the game.
 - Whole-number scaling, with the website's wallpaper and frame around the
   picture when the window is larger than the game
 - Fullscreen with F11, or from the game's settings
+- A display settings menu on F1
+
+## Display settings
+
+Press F1 in the game to open the menu, and F1 or Esc to close it. Everything
+starts at the original look, and a button restores it.
+
+<img src="docs/settings.png?v=1" alt="The display settings menu open over the foyer" width="640">
+
+- The game can be rendered at 320x240 up to 2880x2160, or at the size of the
+  window. The original is 640x480.
+- The frame rate follows the monitor. You can cap it, or turn vertical sync off
+  to go higher. The game runs at the same speed either way.
+- The posterize filter, dithering, fear vignette, TV filter, light shafts and
+  moonlight shadows each have a switch.
+
+The settings are kept in `display.cfg` next to the saves.
 
 ## Install
 
@@ -112,7 +129,8 @@ The program is then at `target/release/paradise-chateau`.
 
 The runtime was checked against the original game running in Godot 4.7.1, by
 driving both with the same input and comparing screenshots, positions and text
-in all 23 rooms. The lighting was then checked against the website itself.
+in all 23 rooms. With both running frame by frame on the same software
+renderer, about 1 pixel in 19,000 differs.
 
 ## Known limitations
 

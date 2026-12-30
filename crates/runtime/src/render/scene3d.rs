@@ -10,6 +10,8 @@ struct Geo {
     bufs: Vec<glow::Buffer>,
     count: i32,
     lines: bool,
+    /// Dropped detail size, index count and byte offset of each simplified version.
+    lods: Rc<Vec<(f32, i32, i32)>>,
 }
 struct GpuMesh {
     version: u32,
@@ -24,6 +26,7 @@ pub struct Scene {
     shadow: (glow::Framebuffer, Texture),
     empty: glow::VertexArray,
     picks: RefCell<FxHashMap<u64, Pick>>,
+    lods: RefCell<FxHashMap<glow::VertexArray, Rc<Vec<(f32, i32, i32)>>>>,
 }
 /// The lights an object is drawn with. `near` is every light whose bounds overlap the object's.
 struct Pick {
@@ -35,7 +38,7 @@ const SHADOW: i32 = 4096;
 
 #[derive(Clone, Copy)]
 enum Shape {
-    Mesh(glow::VertexArray, i32, bool),
+    Mesh(glow::VertexArray, i32, bool, i32),
     Many(glow::VertexArray, i32, i32),
     Quad([f32; 8]),
 }
@@ -49,6 +52,8 @@ struct Draw {
     bb: Aabb,
     priority: i64,
     shadow: bool,
+    /// Casts shadows from both sides whatever its material says.
+    thick: bool,
     lit: Option<Rc<Vec<u64>>>,
 }
 #[derive(Clone)]
@@ -76,6 +81,7 @@ struct Light {
     mask: i64,
     /// False when faded out or on a layer the camera does not draw. Such a light still takes a slot.
     on: bool,
+    node: Obj,
 }
 
 impl Scene {
@@ -93,7 +99,7 @@ impl Scene {
         gl.tex_image_2d(
             glow::TEXTURE_2D,
             0,
-            glow::DEPTH_COMPONENT24 as i32,
+            glow::DEPTH_COMPONENT16 as i32,
             SHADOW,
             SHADOW,
             0,
@@ -113,6 +119,7 @@ impl Scene {
             shadow: (f, t),
             empty: gl.create_vertex_array()?,
             picks: Default::default(),
+            lods: Default::default(),
         })
     }
     pub unsafe fn purge(&self, gl: &glow::Context, f: u64) {
@@ -120,6 +127,7 @@ impl Scene {
             let k = m.used + 1800 > f;
             if !k {
                 for g in &m.geo {
+                    self.lods.borrow_mut().remove(&g.vao);
                     gl.delete_vertex_array(g.vao);
                     for b in &g.bufs {
                         gl.delete_buffer(*b);
@@ -172,21 +180,30 @@ impl Renderer {
         }
         let b = gl.create_buffer().unwrap();
         gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(b));
-        gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes(&s.idx), glow::STATIC_DRAW);
+        let (mut all, mut lods) = (s.idx.clone(), vec![]);
+        for (size, idx) in &s.lods {
+            lods.push((*size, idx.len() as i32, all.len() as i32 * 4));
+            all.extend(idx);
+        }
+        gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes(&all), glow::STATIC_DRAW);
         bufs.push(b);
-        Geo { vao, bufs, count: s.idx.len() as i32, lines: s.lines }
+        Geo { vao, bufs, count: s.idx.len() as i32, lines: s.lines, lods: Rc::new(lods) }
     }
     unsafe fn gpu(&self, id: u64, version: u32, surfs: &[Surf]) -> Vec<(glow::VertexArray, i32, bool)> {
         let mut m = self.scene.meshes.borrow_mut();
         let e = m.entry(id).or_insert_with(|| GpuMesh { version: version.wrapping_sub(1), geo: vec![], used: 0 });
         if e.version != version {
             for g in e.geo.drain(..) {
+                self.scene.lods.borrow_mut().remove(&g.vao);
                 self.gl.delete_vertex_array(g.vao);
                 for b in g.bufs {
                     self.gl.delete_buffer(b);
                 }
             }
             e.geo = surfs.iter().map(|s| self.geo(s)).collect();
+            for g in e.geo.iter().filter(|g| !g.lods.is_empty()) {
+                self.scene.lods.borrow_mut().insert(g.vao, g.lods.clone());
+            }
             e.version = version;
         }
         e.used = self.frame.get();
@@ -203,6 +220,7 @@ impl Renderer {
         env: &mut Option<Obj>,
         bounds: &mut Vec<(usize, usize, Obj, Aabb)>,
     ) {
+        let start = (out.len(), lights.len(), bounds.len());
         if o.class.n3d {
             if !o.pb(N::visible) {
                 return;
@@ -211,7 +229,7 @@ impl Renderer {
                 lights.push(light(o, cam, mask));
             } else if o.is(N::VisualInstance3D) && o.pi(N::layers) & mask != 0 {
                 let from = out.len();
-                let whole = self.instance(o, cam, out);
+                let whole = self.instance(o, out);
                 if let Some(bb) = out[from..].iter().map(|d| d.bb).reduce(|a, b| a.merge(b)) {
                     bounds.push((from, out.len(), o.clone(), whole.unwrap_or(bb)));
                 }
@@ -231,11 +249,25 @@ impl Renderer {
             }
             self.gather(c, cam, mask, out, lights, env, bounds);
         }
+        // Between two game steps a character is drawn part of the way.
+        if let Some(by) = if o.is(N::CharacterBody3D) { crate::app::lag(o) } else { None } {
+            for d in &mut out[start.0..] {
+                d.xf.origin = d.xf.origin + by;
+                d.bb.position = d.bb.position + by;
+            }
+            for l in &mut lights[start.1..] {
+                l.pos = l.pos + by;
+                l.bb.position = l.bb.position + by;
+            }
+            for b in &mut bounds[start.2..] {
+                b.3.position = b.3.position + by;
+            }
+        }
     }
     /// Queues everything one node draws. Returns its bounds when they differ from what it draws.
-    unsafe fn instance(&self, o: &Obj, cam: &Transform3D, out: &mut Vec<Draw>) -> Option<Aabb> {
+    unsafe fn instance(&self, o: &Obj, out: &mut Vec<Draw>) -> Option<Aabb> {
         let xf = gx(o);
-        let (inv, over) = (cam.affine_inverse(), o.po(N::material_override));
+        let over = o.po(N::material_override);
         let shadow = o.pi(N::cast_shadow) != 0;
         let mut add =
             |shape: Shape, mat: Option<Obj>, sprite: Option<Sprite>, xf: Transform3D, tint: Color, bb: Aabb| {
@@ -250,10 +282,11 @@ impl Renderer {
                         sprite: sprite.clone(),
                         xf,
                         tint,
-                        depth: -inv.xform(bb.center()).z - o.pf(N::sorting_offset),
+                        depth: 0.0,
                         bb,
                         priority: p,
                         shadow: shadow && first,
+                        thick: o.pi(N::cast_shadow) == 2,
                         lit: None,
                     });
                     first = false;
@@ -276,7 +309,7 @@ impl Renderer {
                             o.stored(name(&format!("surface_material_override/{i}"))).and_then(|v| v.obj().cloned())
                         })
                         .or_else(|| s.mat.clone());
-                    add(Shape::Mesh(g.0, g.1, g.2), mat, None, xf, Color::WHITE, xf.xform_aabb(s.aabb()));
+                    add(Shape::Mesh(g.0, g.1, g.2, 0), mat, None, xf, Color::WHITE, xf.xform_aabb(s.aabb()));
                 }
             }
             N::MultiMeshInstance3D => {
@@ -444,7 +477,7 @@ impl Renderer {
                     let t = if o.pb(N::local_coords) { xf.mul(&t) } else { t };
                     for (g, s) in g.iter().zip(s.iter()) {
                         add(
-                            Shape::Mesh(g.0, g.1, g.2),
+                            Shape::Mesh(g.0, g.1, g.2, 0),
                             over.clone().or_else(|| s.mat.clone()),
                             None,
                             t,
@@ -459,7 +492,7 @@ impl Renderer {
                 whole = s.iter().map(|s| s.aabb()).reduce(|a, b| a.merge(b));
                 for (g, s) in self.gpu(o.id, o.version.get(), &s).into_iter().zip(s.iter()) {
                     add(
-                        Shape::Mesh(g.0, g.1, g.2),
+                        Shape::Mesh(g.0, g.1, g.2, 0),
                         over.clone().or_else(|| s.mat.clone()),
                         None,
                         xf,
@@ -487,9 +520,26 @@ impl Renderer {
         let cx = camera_xf(cam);
         let (mut draws, mut lights, mut env, mut bounds) = (vec![], vec![], None, vec![]);
         self.gather(&world_of(v), &cx, cam.pi(N::cull_mask), &mut draws, &mut lights, &mut env, &mut bounds);
+        let lens = 2.0 / projection(cam, Vector2::new(t.w as f32, t.h as f32)).0[0];
         for (from, to, o, bb) in bounds {
             let lit = self.pick(&o, bb, &lights);
-            draws[from..to].iter_mut().for_each(|d| d.lit = Some(lit.clone()));
+            let at = if o.pb(N::sorting_use_aabb_center) { bb.center() } else { gx(&o).origin };
+            let far =
+                if cam.pi(N::projection) == 0 { cx.origin.distance_to(at) } else { -cx.affine_inverse().xform(at).z };
+            for d in &mut draws[from..to] {
+                d.lit = Some(lit.clone());
+                d.depth = far - o.pf(N::sorting_offset);
+                if let Shape::Mesh(v, n, _, from) = &mut d.shape {
+                    let lods = self.scene.lods.borrow();
+                    let Some(l) = lods.get(v) else { continue };
+                    let gap = (bb.position - cx.origin).max(cx.origin - bb.end()).max(Vector3::ZERO).length();
+                    // Simplify while the detail lost stays under one pixel.
+                    let k = scale(&d.xf.basis) * o.pf(N::lod_bias) / (gap * lens);
+                    for (_, count, at) in l.iter().take_while(|l| l.0 * k <= 1.0 / t.w as f32) {
+                        (*n, *from) = (*count, *at);
+                    }
+                }
+            }
         }
         let env = cam.po(N::environment).or(env);
         let view = cx.affine_inverse();
@@ -497,6 +547,8 @@ impl Renderer {
         let frustum = proj.mul(&Mat4(view.to_gl()));
         for i in 0..4 {
             proj.0[i * 4 + 1] = -proj.0[i * 4 + 1];
+            // Depth runs from 1 near the camera to 0 far away, as in the engine, so near-ties resolve the same.
+            proj.0[i * 4 + 2] = -proj.0[i * 4 + 2];
         }
         let inside = |b: &Aabb| {
             let c: Vec<[f32; 4]> = (0..8)
@@ -510,57 +562,19 @@ impl Renderer {
 
         // Shadowed directional light, if any.
         let sun = lights.iter().position(|l| l.kind == 0 && l.shadow.is_some());
-        let mut shadow_mat = Mat4::IDENTITY;
-        if let Some(l) = sun.map(|i| &lights[i]) {
-            let reach = 60.0f32.min(cam.pf(N::far));
-            let center = cx.origin - cx.basis.col(2) * reach * 0.5;
-            let r = reach * 0.75;
-            let b = Basis::looking_at(
-                -l.dir,
-                if l.dir.y.abs() > 0.99 { Vector3::new(0.0, 0.0, 1.0) } else { Vector3::UP },
-                false,
-            );
-            // Snap to texels so shadow edges stay put while the camera moves.
-            let q = r * 2.0 / SHADOW as f32;
-            let c = b.xform_inv(center);
-            let center = b.xform(Vector3::new((c.x / q).floor() * q, (c.y / q).floor() * q, c.z));
-            let lv = Transform3D::new(b, center + b.col(2) * 100.0).affine_inverse();
-            let lp = Mat4::ortho(-r, r, -r, r, 0.1, 250.0);
-            shadow_mat = lp.mul(&Mat4(lv.to_gl()));
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.scene.shadow.0));
-            gl.viewport(0, 0, SHADOW, SHADOW);
-            gl.enable(glow::DEPTH_TEST);
-            gl.depth_mask(true);
-            gl.depth_func(glow::LEQUAL);
-            gl.clear_depth_f32(1.0);
-            gl.clear(glow::DEPTH_BUFFER_BIT);
-            gl.enable(glow::POLYGON_OFFSET_FILL);
-            gl.polygon_offset(2.0, 4.0);
-            let f = Frame {
-                view: lv,
-                inv: lv.affine_inverse(),
-                proj: lp,
-                size: (SHADOW as f32, SHADOW as f32),
-                shadow: shadow_mat,
-                env: None,
-                depth_only: true,
-            };
-            for d in draws.iter().filter(|d| d.shadow) {
-                self.draw(d, &f, &lights, 0, None);
-            }
-            gl.disable(glow::POLYGON_OFFSET_FILL);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.fbo));
-            gl.viewport(0, 0, t.w, t.h);
-        }
+        let shadow = sun.map(|i| self.cast(&lights[i], cam, &cx, t, &draws, &lights));
 
-        let f = Frame {
+        let mut f = Frame {
             view,
             inv: cx,
+            facing: cx,
             proj,
             size: (t.w as f32, t.h as f32),
-            shadow: shadow_mat,
+            shadow,
+            bias: 0.0,
             env: env.clone(),
             depth_only: false,
+            solid_parts: false,
         };
         if let Some(e) = &env {
             if e.pi(N::background_mode) == 2 {
@@ -573,30 +587,128 @@ impl Renderer {
         }
         draws.retain(|d| inside(&d.bb));
         let (mut solid, mut clear): (Vec<Draw>, Vec<Draw>) = draws.into_iter().partition(|d| !self.transparent(d));
-        solid.sort_by(|a, b| a.priority.cmp(&b.priority).then(a.depth.total_cmp(&b.depth)));
+        let reach = cam.pf(N::far) - cam.pf(N::near);
+        let layer = |d: &Draw| ((d.depth * 16.0 / reach) as i32).clamp(0, 15);
+        solid.sort_by(|a, b| a.priority.cmp(&b.priority).then(layer(a).cmp(&layer(b))));
         clear.sort_by(|a, b| a.priority.cmp(&b.priority).then(b.depth.total_cmp(&a.depth)));
         gl.enable(glow::DEPTH_TEST);
-        gl.depth_func(glow::LEQUAL);
-        for d in &solid {
-            self.draw(d, &f, &lights, 0, sun);
+        gl.depth_func(glow::GEQUAL);
+        // The engine fills the depth buffer before it draws, and grass takes part with its solid pixels.
+        f.solid_parts = true;
+        gl.color_mask(false, false, false, false);
+        for d in clear.iter().filter(|d| self.half_solid(d)) {
+            self.draw(d, &f, &lights, sun);
         }
-        if let Some(s) = sun {
-            for d in &solid {
-                self.draw(d, &f, &lights, 1, Some(s));
-            }
+        gl.color_mask(true, true, true, true);
+        f.solid_parts = false;
+        for d in &solid {
+            self.draw(d, &f, &lights, sun);
         }
         if clear.iter().any(|d| self.reads_screen(d)) {
             self.copy_screen(t);
         }
         for d in &clear {
-            self.draw(d, &f, &lights, 0, sun);
-            if sun.is_some() {
-                self.draw(d, &f, &lights, 1, sun);
-            }
+            self.draw(d, &f, &lights, sun);
         }
         gl.disable(glow::STENCIL_TEST);
         gl.depth_mask(true);
         gl.enable(glow::BLEND);
+    }
+    /// Draws the light's depth map: up to four slices of the view, each in its own part of the map. The numbers
+    /// follow the engine's cascaded shadows, because they decide where every shadow edge falls.
+    unsafe fn cast(&self, l: &Light, cam: &Obj, cx: &Transform3D, t: &Target, draws: &[Draw], lights: &[Light]) -> Sun {
+        let gl = &self.gl;
+        let o = &l.node;
+        let basis = gx(o).basis.orthonormalized();
+        let flat = cam.pi(N::projection) != 0;
+        let size = Vector2::new(t.w as f32, t.h as f32);
+        let lens = projection(cam, size);
+        let (near, mut far) = (cam.pf(N::near), cam.pf(N::far));
+        let limit = o.pf(N::directional_shadow_max_distance);
+        if limit > 0.0 && !flat {
+            far = far.min(limit);
+        }
+        far = far.max(near + 0.001);
+        let near = near.min(far);
+        let mode = o.pi(N::directional_shadow_mode);
+        let n = [1, 2, 4][mode.clamp(0, 2) as usize];
+        let mut edges = [near; 5];
+        for (i, k) in [N::directional_shadow_split_1, N::directional_shadow_split_2, N::directional_shadow_split_3]
+            .into_iter()
+            .enumerate()
+        {
+            edges[i + 1] = near + o.pf(k) * (far - near);
+        }
+        edges[n..].fill(far);
+        let (w, h) = (if n == 4 { SHADOW / 2 } else { SHADOW }, if n > 1 { SHADOW / 2 } else { SHADOW });
+        let texels = w.max(h) as f32;
+        let pancake = o.pf(N::directional_shadow_pancake_size);
+        let (x, y, z) = (basis.col(0).normalized(), basis.col(1).normalized(), basis.col(2).normalized());
+        let mut sun = Sun { mat: [Mat4::IDENTITY; 4], bias: [0.0; 4], split: [far; 4], n: n as i32, fade: [0.0; 2] };
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.scene.shadow.0));
+        gl.enable(glow::DEPTH_TEST);
+        gl.depth_mask(true);
+        gl.depth_func(glow::GREATER);
+        gl.clear(glow::DEPTH_BUFFER_BIT);
+        let inv = cx.affine_inverse();
+        for i in 0..n {
+            // Corners of this slice of the view.
+            let mut ends = [Vector3::ZERO; 8];
+            for (k, e) in ends.iter_mut().enumerate() {
+                let d = edges[i + (k >> 2)];
+                let half = if flat { 1.0 } else { d };
+                let sx = if k & 1 == 0 { -half } else { half } / lens.0[0];
+                let sy = if k & 2 == 0 { -half } else { half } / lens.0[5];
+                *e = cx.xform(Vector3::new(sx, sy, -d));
+            }
+            let center = ends.iter().fold(Vector3::ZERO, |a, b| a + *b) / 8.0;
+            let radius = ends.iter().map(|e| center.distance_to(*e)).fold(0.0, f32::max) * (texels / (texels - 2.0));
+            let z_min = z.dot(center) - radius;
+            let z_max = z.dot(center) + radius + pancake;
+            let angle = o.pf(N::light_angular_distance);
+            let soft = if angle > 0.0 { angle.to_radians().tan() * (z_max - z_min) } else { 0.0 };
+            // Whole steps keep the edges still while the camera moves.
+            let unit = (radius + soft) * 4.0 / texels;
+            let snap = |v: f32| (v / unit + 0.5).floor() * unit;
+            let (x1, x0) = (snap(x.dot(center) + radius + soft), snap(x.dot(center) - radius - soft));
+            let (y1, y0) = (snap(y.dot(center) + radius + soft), snap(y.dot(center) - radius - soft));
+            let (hx, hy) = ((x1 - x0) * 0.5, (y1 - y0) * 0.5);
+            let at = Transform3D::new(basis, x * (x0 + hx) + y * (y0 + hy) + z * z_max);
+            let mut proj = Mat4::ortho(-hx, hx, -hy, hy, 0.0, z_max - z_min);
+            for c in 0..4 {
+                proj.0[c * 4 + 2] = -proj.0[c * 4 + 2];
+            }
+            let (px, py) = if n == 4 { ((i & 1) as i32 * w, (i >> 1) as i32 * h) } else { (0, i as i32 * h) };
+            gl.viewport(px, py, w, h);
+            let view = at.affine_inverse();
+            let f = Frame {
+                view,
+                inv: at,
+                facing: *cx,
+                proj,
+                size: (w as f32, h as f32),
+                shadow: None,
+                bias: o.pf(N::shadow_bias) / 100.0 * (z_max - z_min),
+                env: None,
+                depth_only: true,
+                solid_parts: false,
+            };
+            for d in draws.iter().filter(|d| d.shadow) {
+                self.draw(d, &f, lights, None);
+            }
+            let (sx, sy) = (w as f32 / SHADOW as f32, h as f32 / SHADOW as f32);
+            let (ox, oy) = (px as f32 / SHADOW as f32, py as f32 / SHADOW as f32);
+            let half = Mat4([0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 0.5, 1.0]);
+            let rect = Mat4([sx, 0.0, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, ox, oy, 0.0, 1.0]);
+            let to_light = Mat4(inv.mul(&at).affine_inverse().to_gl());
+            sun.mat[i] = rect.mul(&half).mul(&proj).mul(&to_light);
+            sun.bias[i] = o.pf(N::shadow_normal_bias) * (radius * 2.0 / texels);
+            sun.split[i] = edges[i + 1];
+        }
+        sun.fade = [-sun.split[3] * o.pf(N::directional_shadow_fade_start).min(0.999), -sun.split[3]];
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.fbo));
+        gl.viewport(0, 0, t.w, t.h);
+        sun
     }
     fn shader_of(&self, d: &Draw) -> Option<Rc<Program>> {
         let m = d.mat.as_ref()?;
@@ -609,13 +721,22 @@ impl Renderer {
     fn reads_screen(&self, d: &Draw) -> bool {
         self.shader_of(d).is_some_and(|p| p.modes.screen)
     }
+    /// See-through materials whose solid parts still hide things and cast shadows.
+    fn half_solid(&self, d: &Draw) -> bool {
+        d.mat.as_ref().filter(|m| m.is(N::BaseMaterial3D)).is_some_and(|m| {
+            m.pi(N::transparency) == 4 && !m.pb(N::no_depth_test) && m.pi(N::depth_draw_mode) != 2
+        })
+    }
     fn transparent(&self, d: &Draw) -> bool {
         if let Some(p) = self.shader_of(d) {
             let m = p.modes;
-            return (m.alpha && !m.scissor) || m.blend != 0 || m.screen || !m.depth_test;
+            return (m.alpha && !m.scissor) || m.blend != 0 || m.screen || !m.depth_test || m.depth_draw == 2;
         }
         if let Some(m) = &d.mat {
-            return matches!(m.pi(N::transparency), 1 | 4) || m.pi(N::blend_mode) != 0 || m.pb(N::no_depth_test);
+            return matches!(m.pi(N::transparency), 1 | 4)
+                || m.pi(N::blend_mode) != 0
+                || m.pb(N::no_depth_test)
+                || m.pi(N::depth_draw_mode) == 2;
         }
         d.sprite.as_ref().is_some_and(|s| s.node.pi(N::alpha_cut) == 0 || s.node.pb(N::no_depth_test))
     }
@@ -646,8 +767,8 @@ impl Renderer {
         gl.uniform_1_f32(p.loc(gl, "u_exposure").as_ref(), e.map_or(1.0, |e| e.pf(N::tonemap_exposure)));
     }
 
-    /// `pass` 0 draws the base; 1 adds the shadowed light `sun` on top.
-    unsafe fn draw(&self, d: &Draw, f: &Frame, lights: &[Light], pass: i32, sun: Option<usize>) {
+    /// `sun` is the light that casts shadows, if there is one.
+    unsafe fn draw(&self, d: &Draw, f: &Frame, lights: &[Light], sun: Option<usize>) {
         let gl = &self.gl;
         let custom = self.shader_of(d);
         let std = d.mat.as_ref().filter(|m| m.is(N::BaseMaterial3D));
@@ -675,23 +796,40 @@ impl Renderer {
                 unshaded: !s.pb(N::shaded),
                 cull: if s.pb(N::double_sided) { 2 } else { 0 },
                 depth_test: !s.pb(N::no_depth_test),
+                diffuse: 0,
                 ..Default::default()
             };
         }
         if f.depth_only && !m.shadows {
             return;
         }
-        if pass == 1 && m.unshaded {
+        if !crate::menu::opts().shafts
+            && d.mat
+                .as_ref()
+                .and_then(|m| m.po(N::shader))
+                .is_some_and(|s| s.ps(N::resource_path).ends_with("/window_light_shaft.gdshader"))
+        {
             return;
         }
         let clear = self.transparent(d);
-        if f.depth_only && clear {
+        if f.depth_only && clear && !self.half_solid(d) {
             return;
         }
 
         gl.use_program(Some(p.id));
         let l = |n| p.loc(gl, n);
-        match m.cull {
+        // Plain opaque materials share the engine's default one for shadows, which is single-sided.
+        let plain = match (&custom, std) {
+            (Some(p), _) => p.modes.fixed,
+            (_, Some(s)) => s.pi(N::transparency) == 0 && !s.pb(N::grow) && s.pi(N::billboard_mode) == 0,
+            _ => sp.is_none(),
+        };
+        let cull = match (f.depth_only, d.thick, plain) {
+            (true, true, _) => 2,
+            (true, _, true) => 0,
+            _ => m.cull,
+        };
+        match cull {
             2 => gl.disable(glow::CULL_FACE),
             c => {
                 gl.enable(glow::CULL_FACE);
@@ -701,9 +839,6 @@ impl Renderer {
         }
         if f.depth_only {
             gl.disable(glow::BLEND);
-        } else if pass == 1 {
-            gl.enable(glow::BLEND);
-            gl.blend_func_separate(if clear { glow::SRC_ALPHA } else { glow::ONE }, glow::ONE, glow::ZERO, glow::ONE);
         } else if clear {
             gl.enable(glow::BLEND);
             match m.blend {
@@ -724,15 +859,12 @@ impl Renderer {
         } else {
             gl.disable(glow::DEPTH_TEST);
         }
-        gl.depth_mask(
-            pass == 0
-                && match m.depth_draw {
-                    1 => true,
-                    2 => false,
-                    _ => !clear,
-                },
-        );
-        match m.stencil.filter(|_| pass == 0 && !f.depth_only) {
+        gl.depth_mask(match m.depth_draw {
+            1 => true,
+            2 => false,
+            _ => !clear || f.depth_only || f.solid_parts,
+        });
+        match m.stencil.filter(|_| !f.depth_only) {
             Some((read, write, ne, r)) => {
                 gl.enable(glow::STENCIL_TEST);
                 gl.stencil_func(if read && ne { glow::NOTEQUAL } else { glow::ALWAYS }, r, 0xFF);
@@ -747,14 +879,18 @@ impl Renderer {
             ("u_model", d.xf.to_gl()),
             ("u_view", f.view.to_gl()),
             ("u_inv_view", f.inv.to_gl()),
+            ("u_facing", f.facing.to_gl()),
             ("u_proj", f.proj.0),
-            ("u_shadow", f.shadow.0),
         ] {
             gl.uniform_matrix_4_f32_slice(l(n).as_ref(), false, &v);
         }
+        gl.uniform_1_f32(l("u_depth_bias").as_ref(), f.bias);
         if let Some(u) = l("u_inv_proj") {
             gl.uniform_matrix_4_f32_slice(Some(&u), false, &f.proj.inverse().0);
         }
+        let s = [0, 1, 2].map(|i| d.xf.basis.col(i).length());
+        let (small, large) = (s[0].min(s[1]).min(s[2]), s[0].max(s[1]).max(s[2]));
+        gl.uniform_1_i32(l("u_uneven").as_ref(), (small / large < 0.999) as i32);
         gl.uniform_1_i32(l("u_inst").as_ref(), matches!(d.shape, Shape::Many(..)) as i32);
         gl.uniform_1_i32(
             l("u_billboard").as_ref(),
@@ -764,6 +900,8 @@ impl Renderer {
                 std.map(|s| s.pi(N::billboard_mode)).or(sp.map(|s| s.pi(N::billboard))).unwrap_or(0)
             } as i32,
         );
+        let keep = std.is_none_or(|s| s.pb(N::billboard_keep_scale));
+        gl.uniform_1_i32(l("u_keep_scale").as_ref(), keep as i32);
         let per_vertex = std.filter(|s| s.pi(N::shading_mode) == 2);
         gl.uniform_1_i32(l("u_vertex_lit").as_ref(), per_vertex.is_some() as i32);
         gl.uniform_1_f32(l("u_vertex_rough").as_ref(), per_vertex.map_or(1.0, |s| s.pf(N::roughness)));
@@ -775,18 +913,18 @@ impl Renderer {
             ("u_opaque", !clear as i32),
             ("u_diffuse", m.diffuse),
             ("u_specular", m.specular),
-            ("u_pass", pass),
+            ("u_sun", (sun.is_some() && !m.unshaded && !f.depth_only) as i32),
         ] {
             gl.uniform_1_i32(l(n).as_ref(), v);
         }
         self.tone(&p, f.env.as_ref());
         if !m.unshaded && !f.depth_only {
-            self.lights(&p, d, f, lights, pass, sun);
+            self.lights(&p, d, f, lights, sun);
         }
         self.fog(&p, f, &custom);
         match (&custom, &d.mat) {
             (Some(p), Some(m)) => self.params(p, m, 0),
-            _ => self.standard_params(&p, std, d),
+            _ => self.standard_params(&p, std, d, f),
         }
 
         gl.vertex_attrib_4_f32(3, 1.0, 1.0, 1.0, 1.0);
@@ -794,10 +932,10 @@ impl Renderer {
         gl.vertex_attrib_4_f32(2, 1.0, 0.0, 0.0, 1.0);
         gl.vertex_attrib_2_f32(5, 0.0, 0.0);
         match d.shape {
-            Shape::Mesh(v, n, lines) => {
+            Shape::Mesh(v, n, lines, from) => {
                 gl.vertex_attrib_2_f32(4, 0.0, 0.0);
                 gl.bind_vertex_array(Some(v));
-                gl.draw_elements(if lines { glow::LINES } else { glow::TRIANGLES }, n, glow::UNSIGNED_INT, 0);
+                gl.draw_elements(if lines { glow::LINES } else { glow::TRIANGLES }, n, glow::UNSIGNED_INT, from);
             }
             Shape::Many(v, n, k) => {
                 gl.bind_vertex_array(Some(v));
@@ -841,18 +979,21 @@ impl Renderer {
         });
         gl.uniform_4_f32(p.loc(gl, "u_ambient").as_ref(), a[0], a[1], a[2], 1.0);
     }
-    unsafe fn standard_params(&self, p: &Program, s: Option<&Obj>, d: &Draw) {
+    unsafe fn standard_params(&self, p: &Program, s: Option<&Obj>, d: &Draw, fr: &Frame) {
         let gl = &self.gl;
         let u = |n: &str| p.uniforms.get(n).map(|u| u.loc);
         let f = |n: &str, v: f32| gl.uniform_1_f32(u(n).as_ref(), v);
         let i = |n: &str, v: bool| gl.uniform_1_i32(u(n).as_ref(), v as i32);
         let sp = d.sprite.as_ref();
-        let c = s.map_or(Color::WHITE, |s| s.p(N::albedo_color).color());
+        // A mesh without a material gets the engine's default grey one.
+        let bare = s.is_none() && sp.is_none();
+        let grey = Color::new(0.6, 0.6, 0.6, 1.0);
+        let c = s.map_or(if bare { grey } else { Color::WHITE }, |s| s.p(N::albedo_color).color());
         gl.uniform_4_f32(u("m_albedo").as_ref(), c.r, c.g, c.b, c.a);
         let pf = |n, x: f32| s.map_or(x, |s| s.pf(n));
         i("m_vcol", sp.is_some() || s.is_some_and(|s| s.pb(N::vertex_color_use_as_albedo)));
-        f("m_metal", pf(N::metallic, 0.0));
-        f("m_rough", pf(N::roughness, 1.0));
+        f("m_metal", pf(N::metallic, if bare { 0.2 } else { 0.0 }));
+        f("m_rough", pf(N::roughness, if bare { 0.8 } else { 1.0 }));
         f("m_spec", pf(N::metallic_specular, 0.5));
         i("m_emit_on", s.is_some_and(|s| s.pb(N::emission_enabled)));
         i("m_emit_mul", s.is_some_and(|s| s.pi(N::emission_operator) == 1));
@@ -873,10 +1014,11 @@ impl Renderer {
             "m_scissor",
             match (s, sp) {
                 (Some(s), _) => {
-                    if s.pi(N::transparency) == 2 {
-                        s.pf(N::alpha_scissor_threshold)
-                    } else {
-                        -1.0
+                    match s.pi(N::transparency) {
+                        2 => s.pf(N::alpha_scissor_threshold),
+                        4 if fr.solid_parts => 0.99,
+                        4 if fr.depth_only => 0.1,
+                        _ => -1.0,
                     }
                 }
                 (None, Some(q)) => match q.node.pi(N::alpha_cut) {
@@ -953,18 +1095,22 @@ impl Renderer {
         picks.insert(o.id, Pick { near: near.iter().map(|l| l.id).collect(), used: used.clone(), frame });
         used
     }
-    unsafe fn lights(&self, p: &Program, d: &Draw, f: &Frame, lights: &[Light], pass: i32, sun: Option<usize>) {
+    unsafe fn lights(&self, p: &Program, d: &Draw, f: &Frame, lights: &[Light], sun: Option<usize>) {
         let gl = &self.gl;
         let l = |n| p.loc(gl, n);
-        if pass == 1 {
-            let s = &lights[sun.unwrap()];
+        if let Some(s) = sun.map(|i| &lights[i]) {
             let v = f.view.basis.xform(s.dir);
-            gl.uniform_4_f32(l("u_dir_dir").as_ref(), v.x, v.y, v.z, 0.0);
-            gl.uniform_4_f32(l("u_dir_col").as_ref(), s.col.x, s.col.y, s.col.z, s.spec);
+            gl.uniform_4_f32(l("u_sun_dir").as_ref(), v.x, v.y, v.z, 0.0);
+            gl.uniform_4_f32(l("u_sun_col").as_ref(), s.col.x, s.col.y, s.col.z, s.spec);
             gl.uniform_1_f32(l("u_shadow_opacity").as_ref(), s.shadow.unwrap_or(1.0));
-            self.bind(14, self.scene.shadow.1, self.sampler(false, false, false));
-            gl.uniform_1_i32(l("u_shadow_map").as_ref(), 14);
-            return;
+            if let Some(s) = &f.shadow {
+                gl.uniform_matrix_4_f32_slice(l("u_shadow[0]").as_ref(), false, bytes_f32(&s.mat));
+                gl.uniform_4_f32_slice(l("u_shadow_bias").as_ref(), &s.bias);
+                gl.uniform_4_f32_slice(l("u_shadow_split").as_ref(), &s.split);
+                gl.uniform_1_i32(l("u_shadow_n").as_ref(), s.n);
+                gl.uniform_2_f32(l("u_shadow_fade").as_ref(), s.fade[0], s.fade[1]);
+            }
+            self.bind(14, self.scene.shadow.1, self.compare);
         }
         gl.uniform_1_i32(l("u_shadow_map").as_ref(), 14);
         let lit = d.lit.as_deref().map_or(&[][..], |l| l);
@@ -1008,14 +1154,35 @@ impl Renderer {
         }
     }
 }
+/// What a lit surface needs to look itself up in the shadow map.
+struct Sun {
+    mat: [Mat4; 4],
+    bias: [f32; 4],
+    split: [f32; 4],
+    n: i32,
+    fade: [f32; 2],
+}
+fn scale(b: &Basis) -> f32 {
+    (0..3).map(|i| b.col(i).length()).fold(0.0, f32::max)
+}
+fn bytes_f32(m: &[Mat4; 4]) -> &[f32] {
+    // SAFETY: four arrays of 16 floats lie back to back.
+    unsafe { std::slice::from_raw_parts(m.as_ptr().cast(), 64) }
+}
 struct Frame {
     view: Transform3D,
     inv: Transform3D,
+    /// The camera billboards turn to, which stays the main one while shadows are drawn.
+    facing: Transform3D,
     proj: Mat4,
     size: (f32, f32),
-    shadow: Mat4,
+    shadow: Option<Sun>,
+    /// Pushes casters away from the light in the depth pass.
+    bias: f32,
     env: Option<Obj>,
     depth_only: bool,
+    /// Only the solid parts of see-through materials, and only into the depth buffer.
+    solid_parts: bool,
 }
 
 fn light(o: &Obj, cam: &Transform3D, layers: i64) -> Light {
@@ -1059,8 +1226,9 @@ fn light(o: &Obj, cam: &Transform3D, layers: i64) -> Light {
         spec: o.pf(N::light_specular) * if kind == 0 { 1.0 } else { 2.0 },
         cone,
         cone_att,
-        shadow: (kind == 0 && o.pb(N::shadow_enabled)).then(|| o.pf(N::shadow_opacity)),
+        shadow: (kind == 0 && o.pb(N::shadow_enabled) && crate::menu::opts().shadows).then(|| o.pf(N::shadow_opacity)),
         id: o.id,
+        node: o.clone(),
         bb: t.xform_aabb(reach),
         weight: range * o.pf(N::light_energy),
         mask: o.pi(N::light_cull_mask),

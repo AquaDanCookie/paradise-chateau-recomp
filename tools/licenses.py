@@ -28,10 +28,14 @@ def add(name, text):
 
 add("Godot Engine (navigation, layout and class data were ported from its source)", (godot / "LICENSE.txt").read_text())
 add("Jolt Physics (character movement was ported from its source)", (godot / "thirdparty/jolt_physics/LICENSE").read_text())
+add("FreeType (glyph rasterizing was ported from its source, used under the FreeType License)", (godot / "thirdparty/freetype/FTL.TXT").read_text())
 for (name, version), p in sorted(used.items()):
     folder = pathlib.Path(p["manifest_path"]).parent
     files = sorted(f for f in folder.iterdir() if f.is_file() and f.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "UNLICENSE", "NOTICE")))
     label = f"{name} {version} ({p['license']})"
+    if name == "imgui-sys":
+        for f in sorted(folder.glob("third-party/imgui-master/**/LICENSE*")):
+            add("Dear ImGui" if f.parent.name == "imgui" else "cimgui", f.read_text())
     if not files:
         add(label, "No licence file is shipped with this crate. See " + (p["repository"] or f"https://crates.io/crates/{name}"))
     for f in files:

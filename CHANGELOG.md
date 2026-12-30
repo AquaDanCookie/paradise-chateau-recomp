@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.0.2] (2026-12-30)
+
+### Added
+
+- A display settings menu on F1, made with Dear ImGui. It sets the rendered
+  resolution (320x240 to 2880x2160, or matching the window), the scaling, the
+  window size, vertical sync and an FPS cap
+- Switches in that menu for the posterize filter, its dithering and number of
+  colours, the fear vignette, the TV filter of the arcade game, the light
+  shafts and the moonlight shadows
+- Characters move smoothly on monitors faster than 60 Hz. The game itself still
+  runs at its normal speed at any frame rate
+
+### Fixed
+
+- The picture now matches the original game almost exactly. Compared frame by
+  frame in all 23 rooms, 1 pixel in about 19,000 still differs, nearly always by
+  one step of the posterize filter
+- Moonlight shadows, blending order, fades, animation timing and text edges
+  follow the engine's own rules
+- Grass and characters cast the same shadows as in the original
+
 ## [1.0.1] (2026-12-30)
 
 ### Added

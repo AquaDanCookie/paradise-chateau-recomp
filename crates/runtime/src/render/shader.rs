@@ -35,6 +35,8 @@ pub struct Modes {
     pub screen: bool,
     pub stencil: Option<(bool, bool, bool, i32)>,
     pub shadows: bool,
+    /// Neither moves vertices nor discards pixels.
+    pub fixed: bool,
 }
 impl Default for Modes {
     fn default() -> Self {
@@ -44,13 +46,15 @@ impl Default for Modes {
             blend: 0,
             depth_draw: 0,
             depth_test: true,
-            diffuse: 0,
+            // Lambert, which a shader gets unless it names another mode.
+            diffuse: 1,
             specular: 0,
             alpha: false,
             scissor: false,
             screen: false,
             stencil: None,
             shadows: true,
+            fixed: false,
         }
     }
 }
@@ -150,6 +154,7 @@ pub fn parse(code: &str) -> Source {
                     "depth_draw_always" => modes.depth_draw = 1,
                     "depth_draw_never" => modes.depth_draw = 2,
                     "depth_test_disabled" => modes.depth_test = false,
+                    "diffuse_burley" => modes.diffuse = 0,
                     "diffuse_lambert" => modes.diffuse = 1,
                     "diffuse_lambert_wrap" => modes.diffuse = 2,
                     "diffuse_toon" => modes.diffuse = 3,
@@ -198,11 +203,16 @@ pub fn parse(code: &str) -> Source {
         .into_owned();
     modes.alpha = re(r"\bALPHA\b\s*[*+\-/]?=").is_match(&fragment).unwrap_or(false);
     modes.scissor = fragment.contains("ALPHA_SCISSOR_THRESHOLD");
+    modes.fixed = !modes.scissor
+        && !re(r"\b(VERTEX|POSITION|MODELVIEW_MATRIX|MODELVIEW_NORMAL_MATRIX)\b\s*[.\w]*\s*[*+\-/]?=")
+            .is_match(&vertex)
+            .unwrap_or(false)
+        && !fragment.contains("discard");
     modes.screen = uniforms.iter().any(|u| u.hint.contains("hint_screen_texture"));
     Source { kind, body: s, vertex, fragment, uniforms, varyings, modes }
 }
 
-const COMMON: &str = "#version 330 core\n#define PI 3.14159265358979\n#define TAU 6.28318530717959\n#define E 2.71828182845905\nuniform float TIME;\nuniform vec2 u_view_size;\n#define VIEWPORT_SIZE u_view_size\n#define SCREEN_PIXEL_SIZE (1.0 / u_view_size)\n";
+const COMMON: &str = "#version 330 core\n#define PI 3.14159265358979\n#define TAU 6.28318530717959\n#define E 2.71828182845905\nuniform float TIME;\nuniform vec2 u_view_size;\nuniform float u_px = 1.0;\n#define VIEWPORT_SIZE (u_view_size / u_px)\n#define SCREEN_PIXEL_SIZE (u_px / u_view_size)\n";
 /// Lights of each kind per object, the engine's default for this renderer.
 pub const LIGHTS: usize = 8;
 
@@ -232,9 +242,9 @@ pub fn spatial(s: &Source) -> (String, String) {
     let v = format!("{COMMON}
 layout(location=0) in vec3 a_pos; layout(location=1) in vec3 a_nrm; layout(location=2) in vec4 a_tan; layout(location=3) in vec4 a_col; layout(location=4) in vec2 a_uv; layout(location=5) in vec2 a_uv2;
 layout(location=6) in mat4 i_xf; layout(location=10) in vec4 i_col; layout(location=11) in vec4 i_data;
-uniform mat4 u_model, u_view, u_inv_view, u_proj, u_inv_proj, u_shadow; uniform bool u_inst; uniform int u_billboard; uniform vec4 u_tint; uniform float u_grow;
-out vec3 v_vertex, v_normal, v_tangent, v_binormal, v_opos, v_onrm; out vec4 v_color, v_shadow; out vec2 v_uv, v_uv2;
-out vec3 v_dl, v_sl; uniform bool u_vertex_lit; uniform float u_vertex_rough; uniform int u_diffuse, u_specular, u_pass;
+uniform mat4 u_facing, u_model, u_view, u_inv_view, u_proj, u_inv_proj; uniform mat4 u_shadow[4]; uniform vec4 u_shadow_bias; uniform float u_depth_bias; uniform bool u_inst, u_uneven, u_keep_scale; uniform int u_billboard; uniform vec4 u_tint; uniform float u_grow;
+out vec3 v_vertex, v_normal, v_tangent, v_binormal, v_opos, v_onrm; out vec4 v_color, v_shadow[4]; out vec2 v_uv, v_uv2;
+out vec3 v_dl, v_sl, v_sun_dl, v_sun_sl; uniform bool u_vertex_lit, u_sun; uniform vec4 u_sun_dir, u_sun_col; uniform float u_vertex_rough; uniform int u_diffuse, u_specular;
 uniform int u_omni_n, u_spot_n, u_dir_n; uniform vec4 u_omni_pos[{LIGHTS}], u_omni_col[{LIGHTS}], u_spot_pos[{LIGHTS}], u_spot_col[{LIGHTS}], u_spot_dir[{LIGHTS}], u_dir_dir[4], u_dir_col[4]; uniform vec2 u_omni_ext[{LIGHTS}], u_spot_ext[{LIGHTS}];
 vec3 VERTEX, NORMAL, TANGENT, BINORMAL; vec4 COLOR, INSTANCE_CUSTOM, POSITION; vec2 UV, UV2; mat4 MODEL_MATRIX, MODELVIEW_MATRIX; mat3 MODELVIEW_NORMAL_MATRIX;
 #define VIEW_MATRIX u_view
@@ -251,32 +261,39 @@ void lit(vec3 N, vec3 L, vec3 V, vec3 col) {{
 }}
 void main() {{
     MODEL_MATRIX = u_inst ? u_model * i_xf : u_model;
-    if (u_billboard == 1) MODELVIEW_MATRIX = VIEW_MATRIX * mat4(vec4(normalize(INV_VIEW_MATRIX[0].xyz) * length(MODEL_MATRIX[0].xyz), 0.0), vec4(normalize(INV_VIEW_MATRIX[1].xyz) * length(MODEL_MATRIX[1].xyz), 0.0), vec4(normalize(INV_VIEW_MATRIX[2].xyz) * length(MODEL_MATRIX[2].xyz), 0.0), MODEL_MATRIX[3]);
-    else if (u_billboard == 2) {{ vec3 x = normalize(cross(vec3(0.0, 1.0, 0.0), INV_VIEW_MATRIX[2].xyz)); MODELVIEW_MATRIX = VIEW_MATRIX * mat4(vec4(x * length(MODEL_MATRIX[0].xyz), 0.0), vec4(0.0, length(MODEL_MATRIX[1].xyz), 0.0, 0.0), vec4(normalize(cross(x, vec3(0.0, 1.0, 0.0))) * length(MODEL_MATRIX[2].xyz), 0.0), MODEL_MATRIX[3]); }}
+    if (u_billboard != 0) {{
+        mat4 face = mat4(u_facing[0], u_facing[1], u_facing[2], MODEL_MATRIX[3]);
+        if (u_billboard == 2) {{ face[0] = vec4(normalize(cross(vec3(0.0, 1.0, 0.0), u_facing[2].xyz)), 0.0); face[1] = vec4(0.0, 1.0, 0.0, 0.0); face[2] = vec4(normalize(cross(u_facing[0].xyz, vec3(0.0, 1.0, 0.0))), 0.0); }}
+        if (u_keep_scale) for (int i = 0; i < 3; i++) face[i] *= length(MODEL_MATRIX[i].xyz);
+        MODELVIEW_MATRIX = VIEW_MATRIX * face;
+    }}
     else MODELVIEW_MATRIX = VIEW_MATRIX * MODEL_MATRIX;
-    MODELVIEW_NORMAL_MATRIX = transpose(inverse(mat3(MODELVIEW_MATRIX)));
-    VERTEX = a_pos + a_nrm * u_grow; NORMAL = a_nrm; TANGENT = a_tan.xyz; BINORMAL = cross(a_nrm, a_tan.xyz) * a_tan.w; COLOR = a_col * u_tint; if (u_inst) COLOR *= i_col; INSTANCE_CUSTOM = i_data; UV = a_uv; UV2 = a_uv2;
+    MODELVIEW_NORMAL_MATRIX = u_billboard != 0 ? mat3(MODELVIEW_MATRIX) : mat3(u_view) * (u_uneven ? transpose(inverse(mat3(MODEL_MATRIX))) : mat3(MODEL_MATRIX));
+    VERTEX = a_pos + a_nrm * u_grow; NORMAL = a_nrm; TANGENT = a_tan.xyz; BINORMAL = normalize(cross(a_nrm, a_tan.xyz) * a_tan.w); COLOR = a_col * u_tint; if (u_inst) COLOR *= i_col; INSTANCE_CUSTOM = i_data; UV = a_uv; UV2 = a_uv2;
     v_opos = a_pos; v_onrm = a_nrm;
     gd_vertex();
     vec4 p = MODELVIEW_MATRIX * vec4(VERTEX, 1.0);
-    v_vertex = p.xyz; v_normal = MODELVIEW_NORMAL_MATRIX * NORMAL; v_tangent = MODELVIEW_NORMAL_MATRIX * TANGENT; v_binormal = MODELVIEW_NORMAL_MATRIX * BINORMAL; v_color = COLOR; v_uv = UV; v_uv2 = UV2;
-    v_shadow = u_shadow * u_inv_view * p;
-    v_dl = v_sl = vec3(0.0);
+    v_vertex = p.xyz; v_normal = normalize(MODELVIEW_NORMAL_MATRIX * NORMAL); v_tangent = normalize(MODELVIEW_NORMAL_MATRIX * TANGENT); v_binormal = normalize(MODELVIEW_NORMAL_MATRIX * BINORMAL); v_color = COLOR; v_uv = UV; v_uv2 = UV2;
+    if (u_sun) {{
+        vec3 sn = normalize(v_normal), sb = sn * (1.0 - max(0.0, dot(u_sun_dir.xyz, -sn)));
+        for (int i = 0; i < 4; i++) v_shadow[i] = u_shadow[i] * vec4(v_vertex + sb * u_shadow_bias[i], 1.0);
+    }}
+    if (u_depth_bias != 0.0) {{ p.xyz += p.xyz * u_depth_bias / dot(p.xyz, p.xyz); }}
+    v_dl = v_sl = v_sun_dl = v_sun_sl = vec3(0.0);
     if (u_vertex_lit) {{
         vec3 N = normalize(v_normal), V = -normalize(v_vertex);
-        for (int i = 0; i < (u_pass == 1 ? 1 : u_dir_n); i++) lit(N, u_dir_dir[i].xyz, V, u_dir_col[i].rgb);
-        if (u_pass == 0) {{
-            for (int i = 0; i < u_omni_n; i++) {{ vec3 r = u_omni_pos[i].xyz - v_vertex; float d = length(r); lit(N, r / d, V, u_omni_col[i].rgb * falloff(d, u_omni_pos[i].w, u_omni_ext[i].x)); }}
-            for (int i = 0; i < u_spot_n; i++) {{ vec3 r = u_spot_pos[i].xyz - v_vertex; float d = length(r); vec3 L = r / d; float ca = u_spot_dir[i].w, sc = max(dot(-L, u_spot_dir[i].xyz), ca), rim = max(0.0001, (1.0 - sc) / (1.0 - ca)); lit(N, L, V, u_spot_col[i].rgb * falloff(d, u_spot_pos[i].w, u_spot_ext[i].x) * (1.0 - pow(rim, u_spot_ext[i].y))); }}
-        }}
+        if (u_sun) {{ lit(N, u_sun_dir.xyz, V, u_sun_col.rgb); v_sun_dl = v_dl; v_sun_sl = v_sl; v_dl = v_sl = vec3(0.0); }}
+        for (int i = 0; i < u_dir_n; i++) lit(N, u_dir_dir[i].xyz, V, u_dir_col[i].rgb);
+        for (int i = 0; i < u_omni_n; i++) {{ vec3 r = u_omni_pos[i].xyz - v_vertex; float d = length(r); lit(N, r / d, V, u_omni_col[i].rgb * falloff(d, u_omni_pos[i].w, u_omni_ext[i].x)); }}
+        for (int i = 0; i < u_spot_n; i++) {{ vec3 r = u_spot_pos[i].xyz - v_vertex; float d = length(r); vec3 L = r / d; float ca = u_spot_dir[i].w, sc = max(dot(-L, u_spot_dir[i].xyz), ca), rim = max(0.0001, (1.0 - sc) / (1.0 - ca)); lit(N, L, V, u_spot_col[i].rgb * falloff(d, u_spot_pos[i].w, u_spot_ext[i].x) * (1.0 - pow(rim, u_spot_ext[i].y))); }}
     }}
     gl_Position = {};
 }}", stage(s, true), s.body, s.vertex, if pos { "POSITION" } else { "u_proj * p" });
     let f = format!("{COMMON}
-in vec3 v_vertex, v_normal, v_tangent, v_binormal, v_opos, v_onrm; in vec4 v_color, v_shadow; in vec2 v_uv, v_uv2; in vec3 v_dl, v_sl; uniform bool u_vertex_lit; out vec4 o_color;
-uniform mat4 u_model, u_view, u_inv_view, u_proj, u_inv_proj; uniform bool u_unshaded, u_opaque, u_depth_only; uniform int u_diffuse, u_specular, u_pass, u_tonemap; uniform float u_white, u_exposure;
+in vec3 v_vertex, v_normal, v_tangent, v_binormal, v_opos, v_onrm; in vec4 v_color, v_shadow[4]; in vec2 v_uv, v_uv2; in vec3 v_dl, v_sl, v_sun_dl, v_sun_sl; uniform bool u_vertex_lit, u_sun; uniform vec4 u_sun_dir, u_sun_col; out vec4 o_color;
+uniform mat4 u_model, u_view, u_inv_view, u_proj, u_inv_proj; uniform bool u_unshaded, u_opaque, u_depth_only; uniform int u_diffuse, u_specular, u_tonemap; uniform float u_white, u_exposure;
 uniform int u_omni_n, u_spot_n, u_dir_n; uniform vec4 u_omni_pos[{LIGHTS}], u_omni_col[{LIGHTS}], u_spot_pos[{LIGHTS}], u_spot_col[{LIGHTS}], u_spot_dir[{LIGHTS}], u_dir_dir[4], u_dir_col[4]; uniform vec2 u_omni_ext[{LIGHTS}], u_spot_ext[{LIGHTS}];
-uniform vec4 u_ambient, u_fog; uniform vec4 u_fog_depth; uniform bool u_fog_on; uniform sampler2D u_shadow_map; uniform float u_shadow_opacity;
+uniform vec4 u_ambient, u_fog; uniform vec4 u_fog_depth; uniform bool u_fog_on; uniform highp sampler2DShadow u_shadow_map; uniform float u_shadow_opacity; uniform vec4 u_shadow_split; uniform vec2 u_shadow_fade; uniform int u_shadow_n;
 vec3 ALBEDO = vec3(1.0), EMISSION = vec3(0.0), NORMAL, TANGENT, BINORMAL, VERTEX, VIEW, NORMAL_MAP = vec3(0.5); vec4 COLOR; vec2 UV, UV2, SCREEN_UV; float ALPHA = 1.0, METALLIC = 0.0, ROUGHNESS = 1.0, SPECULAR = 0.5, ALPHA_SCISSOR_THRESHOLD = -1.0, NORMAL_MAP_DEPTH = 1.0, AO = 1.0; bool FRONT_FACING;
 #define FRAGCOORD gl_FragCoord
 #define MODEL_MATRIX u_model
@@ -306,40 +323,49 @@ void lit(vec3 N, vec3 L, vec3 V, vec3 col, float att, vec3 f0, float spec) {{
 }}
 float falloff(float d, float inv, float k) {{ float n = d * inv; n *= n; n *= n; n = max(1.0 - n, 0.0); return n * n * pow(max(d, 0.0001), -k); }}
 void main() {{
-    VERTEX = v_vertex; VIEW = -normalize(v_vertex); FRONT_FACING = gl_FrontFacing; NORMAL = normalize(v_normal); if (!gl_FrontFacing) NORMAL = -NORMAL; TANGENT = v_tangent; BINORMAL = v_binormal; COLOR = v_color; UV = v_uv; UV2 = v_uv2; SCREEN_UV = gl_FragCoord.xy / u_view_size;
+    VERTEX = v_vertex; VIEW = -normalize(v_vertex); FRONT_FACING = gl_FrontFacing; NORMAL = v_normal; if (!gl_FrontFacing) NORMAL = -NORMAL; TANGENT = v_tangent; BINORMAL = v_binormal; COLOR = v_color; UV = v_uv; UV2 = v_uv2; SCREEN_UV = gl_FragCoord.xy / u_view_size;
     gd_fragment();
     if (ALPHA_SCISSOR_THRESHOLD >= 0.0) {{ if (ALPHA < ALPHA_SCISSOR_THRESHOLD) discard; ALPHA = 1.0; }}
     if (u_opaque) ALPHA = 1.0;
     if (u_depth_only) {{ o_color = vec4(1.0); return; }}
-    vec3 alb = to_lin(max(ALBEDO, vec3(0.0))), c;
+    vec3 alb = to_lin(max(ALBEDO, vec3(0.0))), sun = vec3(0.0), c;
     if (u_unshaded) c = alb;
     else {{
         vec3 N = normalize(NORMAL);
-        if (NORMAL_MAP != vec3(0.5)) {{ vec3 m; m.xy = NORMAL_MAP.xy * 2.0 - 1.0; m.z = sqrt(max(0.0, 1.0 - dot(m.xy, m.xy))); N = normalize(mix(N, normalize(TANGENT) * m.x + normalize(BINORMAL) * m.y + N * m.z, NORMAL_MAP_DEPTH)); }}
+        if (NORMAL_MAP != vec3(0.5)) {{ vec3 m; m.xy = NORMAL_MAP.xy * 2.0 - 1.0; m.z = sqrt(max(0.0, 1.0 - dot(m.xy, m.xy))); N = normalize(mix(NORMAL, TANGENT * m.x + BINORMAL * m.y + NORMAL * m.z, NORMAL_MAP_DEPTH)); }}
+        // A tangent equal to the normal gives no direction at all. The original shows such faces unlit.
+        bool lost = !(dot(N, N) > 0.5);
         vec3 f0 = mix(vec3(0.16 * SPECULAR * SPECULAR), alb, METALLIC);
-        if (u_pass == 1) {{
-            vec3 q = v_shadow.xyz / v_shadow.w * 0.5 + 0.5; float s = 1.0;
-            if (q.z < 1.0 && all(greaterThan(q.xy, vec2(0.0))) && all(lessThan(q.xy, vec2(1.0)))) {{ s = 0.0; vec2 px = 1.0 / vec2(textureSize(u_shadow_map, 0)); for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) s += texture(u_shadow_map, q.xy + vec2(x, y) * px).r < q.z - 0.0006 ? 0.0 : 1.0; s /= 9.0; }}
-            if (u_vertex_lit) {{ dl = v_dl * mix(1.0, s, u_shadow_opacity); sl = v_sl * f0 * mix(1.0, s, u_shadow_opacity); }}
-            else lit(N, u_dir_dir[0].xyz, VIEW, u_dir_col[0].rgb, mix(1.0, s, u_shadow_opacity), f0, u_dir_col[0].a);
-            o_color = vec4(to_srgb(tone((dl * alb * (1.0 - METALLIC) + sl) * u_exposure)), ALPHA); return;
-        }}
         if (u_vertex_lit) {{ dl = v_dl; sl = v_sl * f0; }}
         else {{
             for (int i = 0; i < u_dir_n; i++) lit(N, u_dir_dir[i].xyz, VIEW, u_dir_col[i].rgb, 1.0, f0, u_dir_col[i].a);
             for (int i = 0; i < u_omni_n; i++) {{ vec3 r = u_omni_pos[i].xyz - VERTEX; float d = length(r); lit(N, r / d, VIEW, u_omni_col[i].rgb, falloff(d, u_omni_pos[i].w, u_omni_ext[i].x), f0, u_omni_col[i].a); }}
             for (int i = 0; i < u_spot_n; i++) {{ vec3 r = u_spot_pos[i].xyz - VERTEX; float d = length(r); vec3 L = r / d; float ca = u_spot_dir[i].w, sc = max(dot(-L, u_spot_dir[i].xyz), ca), rim = max(0.0001, (1.0 - sc) / (1.0 - ca)); lit(N, L, VIEW, u_spot_col[i].rgb, falloff(d, u_spot_pos[i].w, u_spot_ext[i].x) * (1.0 - pow(rim, u_spot_ext[i].y)), f0, u_spot_col[i].a); }}
         }}
+        if (lost) {{ dl = vec3(0.0); sl = vec3(0.0); }}
         c = (dl * alb + u_ambient.rgb * alb * AO) * (1.0 - METALLIC) + sl + to_lin(EMISSION);
+        dl = sl = vec3(0.0);
+        if (u_sun) {{
+            float z = -v_vertex.z, s = 1.0; vec4 q = v_shadow[0];
+            if (u_shadow_n == 4) q = z < u_shadow_split.x ? v_shadow[0] : z < u_shadow_split.y ? v_shadow[1] : z < u_shadow_split.z ? v_shadow[2] : v_shadow[3];
+            else if (u_shadow_n == 2 && z >= u_shadow_split.x) q = v_shadow[1];
+            if (u_shadow_n == 1 || z < u_shadow_split.w) {{ float px = 1.0 / float(textureSize(u_shadow_map, 0).x); q /= q.w; s = textureLod(u_shadow_map, q.xyz, 0.0) + textureLod(u_shadow_map, q.xyz + vec3(px, 0.0, 0.0), 0.0) + textureLod(u_shadow_map, q.xyz - vec3(px, 0.0, 0.0), 0.0) + textureLod(u_shadow_map, q.xyz + vec3(0.0, px, 0.0), 0.0) + textureLod(u_shadow_map, q.xyz - vec3(0.0, px, 0.0), 0.0); s *= 1.0 / 5.0; }}
+            s = mix(s, 1.0, smoothstep(u_shadow_fade.x, u_shadow_fade.y, v_vertex.z));
+            if (u_vertex_lit) {{ dl = v_sun_dl * mix(1.0, s, u_shadow_opacity); sl = v_sun_sl * f0 * mix(1.0, s, u_shadow_opacity); }}
+            else lit(N, u_sun_dir.xyz, VIEW, u_sun_col.rgb, mix(1.0, s, u_shadow_opacity), f0, u_sun_col.a);
+            if (lost) {{ dl = vec3(0.0); sl = vec3(0.0); }}
+            sun = (dl * alb * (1.0 - METALLIC) + sl) * u_exposure;
+        }}
     }}
-    if (u_fog_on) {{ float z = length(VERTEX), a = u_fog_depth.w > 0.5 ? pow(smoothstep(u_fog_depth.x, u_fog_depth.y, z), u_fog_depth.z) * u_fog.a : 1.0 - exp(min(0.0, -z * u_fog.a)); c = mix(c, u_fog.rgb, a); }}
-    o_color = vec4(to_srgb(tone(c * u_exposure)), ALPHA);
+    if (u_fog_on) {{ float z = length(VERTEX), a = u_fog_depth.w > 0.5 ? pow(smoothstep(u_fog_depth.x, u_fog_depth.y, z), u_fog_depth.z) * u_fog.a : 1.0 - exp(min(0.0, -z * u_fog.a)); c = mix(c, u_fog.rgb, a); sun *= 1.0 - a; }}
+    // The shadowed light joins after tone mapping, as in the engine.
+    o_color = vec4(to_srgb(tone(c * u_exposure)) + (u_sun ? to_srgb(tone(sun)) : vec3(0.0)), ALPHA);
 }}", stage(s, false), s.body, s.fragment);
     (v, f)
 }
 pub fn canvas(s: &Source) -> (String, String) {
     let v = format!("{COMMON}layout(location=0) in vec2 a_pos; layout(location=1) in vec2 a_uv; layout(location=2) in vec4 a_col; out vec2 v_uv; out vec4 v_col;\nvec2 VERTEX, UV; vec4 COLOR;\n{}{}\nvoid gd_vertex() {{{}}}\nvoid main() {{ VERTEX = a_pos; UV = a_uv; COLOR = a_col; gd_vertex(); v_uv = UV; v_col = COLOR; gl_Position = vec4(VERTEX / u_view_size * 2.0 - 1.0, 0.0, 1.0); }}", stage(s, true), s.body, s.vertex);
-    let f = format!("{COMMON}in vec2 v_uv; in vec4 v_col; out vec4 o_color; uniform sampler2D u_tex; uniform sampler2D u_mask; uniform int u_masked;\nvec2 UV, SCREEN_UV; vec4 COLOR;\n#define TEXTURE u_tex\n#define FRAGCOORD gl_FragCoord\n#define TEXTURE_PIXEL_SIZE (1.0 / vec2(textureSize(u_tex, 0)))\n{}{}\nvoid gd_fragment() {{{}}}\nvoid main() {{ UV = v_uv; SCREEN_UV = gl_FragCoord.xy / u_view_size; COLOR = v_col * texture(u_tex, v_uv); gd_fragment(); if (u_masked == 1) COLOR.a *= texture(u_mask, SCREEN_UV).a; o_color = COLOR; }}", stage(s, false), s.body, s.fragment);
+    let f = format!("{COMMON}in vec2 v_uv; in vec4 v_col; out vec4 o_color; uniform sampler2D u_tex; uniform sampler2D u_mask; uniform int u_masked;\nvec2 UV, SCREEN_UV; vec4 COLOR;\n#define TEXTURE u_tex\n#define FRAGCOORD vec4(floor(gl_FragCoord.xy / u_px) + 0.5, gl_FragCoord.zw)\n#define TEXTURE_PIXEL_SIZE (1.0 / vec2(textureSize(u_tex, 0)))\n{}{}\nvoid gd_fragment() {{{}}}\nvoid main() {{ UV = v_uv; SCREEN_UV = gl_FragCoord.xy / u_view_size; COLOR = v_col * texture(u_tex, v_uv); gd_fragment(); if (u_masked == 1) COLOR.a *= texture(u_mask, SCREEN_UV).a; o_color = COLOR; }}", stage(s, false), s.body, s.fragment);
     (v, f)
 }
 pub fn sky(s: &Source) -> (String, String) {

@@ -8,7 +8,7 @@ use crate::names::{name, N};
 use crate::object::Obj;
 use crate::scene::{root, tree};
 use crate::variant::*;
-use crate::{err, font, texture};
+use crate::{err, font, menu, texture};
 use draw2d::{Mask, Tex, V2};
 use glow::HasContext;
 use rustc_hash::FxHashMap;
@@ -25,6 +25,7 @@ struct Target {
     depth: glow::Renderbuffer,
     w: i32,
     h: i32,
+    opaque: bool,
 }
 struct Cached {
     tex: Texture,
@@ -45,9 +46,11 @@ pub struct Renderer {
     black: Texture,
     plain: Rc<Program>,
     standard: Rc<Program>,
+    /// Samples the shadow map: compares, then blends the four nearest results.
+    compare: glow::Sampler,
     vao2: glow::VertexArray,
     vbo2: glow::Buffer,
-    copy: RefCell<Option<(Texture, i32, i32)>>,
+    copy: RefCell<Option<(Texture, i32, i32, bool)>>,
     mask: RefCell<Option<Target>>,
     frame: Cell<u64>,
     scene: scene3d::Scene,
@@ -96,6 +99,30 @@ fn bytes<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
+fn pixels(opaque: bool) -> (u32, u32) {
+    if opaque {
+        (glow::RGB10_A2, glow::UNSIGNED_INT_2_10_10_10_REV)
+    } else {
+        (glow::RGBA8, glow::UNSIGNED_BYTE)
+    }
+}
+/// The game's screen effects that the menu can switch off.
+#[derive(Clone, Copy, PartialEq)]
+enum Effect {
+    None,
+    Posterize,
+    Vignette,
+    Tv,
+}
+fn effect(shader: &Obj) -> Effect {
+    let p = shader.ps(N::resource_path);
+    match p.rsplit('/').next() {
+        Some("posterize.gdshader") => Effect::Posterize,
+        Some("fear_vignette.gdshader") => Effect::Vignette,
+        Some("tv_crt.gdshader") => Effect::Tv,
+        _ => Effect::None,
+    }
+}
 impl Renderer {
     unsafe fn new(gl: glow::Context) -> Result<Self, String> {
         let samplers: Vec<glow::Sampler> = (0..8)
@@ -123,6 +150,17 @@ impl Renderer {
                 Ok(s)
             })
             .collect::<Result<_, String>>()?;
+        let compare = gl.create_sampler()?;
+        for (k, v) in [
+            (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+            (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+            (glow::TEXTURE_COMPARE_MODE, glow::COMPARE_REF_TO_TEXTURE),
+            (glow::TEXTURE_COMPARE_FUNC, glow::GREATER),
+        ] {
+            gl.sampler_parameter_i32(compare, k, v as i32);
+        }
         let vao2 = gl.create_vertex_array()?;
         let (vbo2, ibo2) = (gl.create_buffer()?, gl.create_buffer()?);
         gl.bind_vertex_array(Some(vao2));
@@ -157,6 +195,7 @@ impl Renderer {
             videos: Default::default(),
             programs: Default::default(),
             samplers: samplers.try_into().unwrap(),
+            compare,
             vao2,
             vbo2,
             copy: Default::default(),
@@ -165,20 +204,22 @@ impl Renderer {
             gl,
         })
     }
-    unsafe fn make_target(&self, w: i32, h: i32) -> Target {
+    /// Opaque targets keep 10 bits per colour, as the engine's do. The posterize filter shows the difference.
+    unsafe fn make_target(&self, w: i32, h: i32, opaque: bool) -> Target {
         let gl = &self.gl;
+        let format = pixels(opaque);
         let (color, depth, fbo) =
             (gl.create_texture().unwrap(), gl.create_renderbuffer().unwrap(), gl.create_framebuffer().unwrap());
         gl.bind_texture(glow::TEXTURE_2D, Some(color));
         gl.tex_image_2d(
             glow::TEXTURE_2D,
             0,
-            glow::RGBA8 as i32,
+            format.0 as i32,
             w,
             h,
             0,
             glow::RGBA,
-            glow::UNSIGNED_BYTE,
+            format.1,
             glow::PixelUnpackData::Slice(None),
         );
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
@@ -187,7 +228,7 @@ impl Renderer {
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
         gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(color), 0);
         gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_STENCIL_ATTACHMENT, glow::RENDERBUFFER, Some(depth));
-        Target { fbo, color, depth, w, h }
+        Target { fbo, color, depth, w, h, opaque }
     }
     unsafe fn drop_target(&self, t: Target) {
         self.gl.delete_framebuffer(t.fbo);
@@ -430,9 +471,10 @@ impl Renderer {
     }
     unsafe fn copy_screen(&self, t: &Target) {
         let gl = &self.gl;
+        let format = pixels(t.opaque);
         gl.active_texture(SPARE);
         let mut c = self.copy.borrow_mut();
-        if c.is_none_or(|c| (c.1, c.2) != (t.w, t.h)) {
+        if c.is_none_or(|c| (c.1, c.2, c.3) != (t.w, t.h, t.opaque)) {
             if let Some(c) = c.take() {
                 gl.delete_texture(c.0);
             }
@@ -441,16 +483,16 @@ impl Renderer {
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RGBA8 as i32,
+                format.0 as i32,
                 t.w,
                 t.h,
                 0,
                 glow::RGBA,
-                glow::UNSIGNED_BYTE,
+                format.1,
                 glow::PixelUnpackData::Slice(None),
             );
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
-            *c = Some((x, t.w, t.h));
+            *c = Some((x, t.w, t.h, t.opaque));
         }
         gl.bind_texture(glow::TEXTURE_2D, c.map(|c| c.0));
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(t.fbo));
@@ -518,9 +560,11 @@ impl Renderer {
     unsafe fn viewport(&self, v: &Obj) {
         let gl = &self.gl;
         let s = crate::camera::viewport_size(v);
-        let (w, h) = (s.x.max(2.0) as i32, s.y.max(2.0) as i32);
-        if self.targets.borrow().get(&v.id).is_none_or(|t| (t.w, t.h) != (w, h)) {
-            let t = self.make_target(w, h);
+        let k = menu::scale();
+        let (w, h) = ((s.x.max(2.0) * k).round() as i32, (s.y.max(2.0) * k).round() as i32);
+        let opaque = !v.pb(N::transparent_bg);
+        if self.targets.borrow().get(&v.id).is_none_or(|t| (t.w, t.h, t.opaque) != (w, h, opaque)) {
+            let t = self.make_target(w, h, opaque);
             if let Some(o) = self.targets.borrow_mut().insert(v.id, t) {
                 self.drop_target(o);
             }
@@ -534,6 +578,7 @@ impl Renderer {
         gl.stencil_mask(0xFF);
         let a = if v.pb(N::transparent_bg) { 0.0 } else { 1.0 };
         gl.clear_color(0.0, 0.0, 0.0, a);
+        gl.clear_depth_f32(0.0);
         gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
         if !v.pb(N::disable_3d) {
             if let Some(c) = crate::camera::current(v) {
@@ -544,7 +589,16 @@ impl Renderer {
     }
     unsafe fn canvas(&self, v: &Obj, t: &Target) {
         let gl = &self.gl;
-        let l = draw2d::build(v);
+        let mut l = draw2d::build(v);
+        let (k, opts) = (menu::scale(), menu::opts());
+        if k != 1.0 {
+            for v in &mut l.v {
+                v.p = v.p.map(|p| p * k);
+            }
+            for r in l.cmds.iter_mut().filter_map(|c| c.clip.as_mut()) {
+                *r = Rect2::from(r.position * k, r.size * k);
+            }
+        }
         if l.cmds.is_empty() {
             return;
         }
@@ -560,6 +614,13 @@ impl Renderer {
         gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes(&l.i), glow::STREAM_DRAW);
         let mut last = Mask::Off;
         for c in &l.cmds {
+            let effect = c.mat.as_ref().and_then(|m| m.po(N::shader)).map_or(Effect::None, |s| effect(&s));
+            match effect {
+                Effect::Posterize if !opts.posterize => continue,
+                Effect::Vignette if !opts.vignette => continue,
+                Effect::Tv if !opts.crt => continue,
+                _ => {}
+            }
             let p = c.mat.as_ref().and_then(|m| self.program(&m.po(N::shader)?)).unwrap_or_else(|| self.plain.clone());
             if p.modes.screen {
                 self.copy_screen(t);
@@ -568,7 +629,7 @@ impl Renderer {
                 if last != Mask::Write {
                     let mut m = self.mask.borrow_mut();
                     if m.as_ref().is_none_or(|m| (m.w, m.h) != (t.w, t.h)) {
-                        *m = Some(self.make_target(t.w, t.h));
+                        *m = Some(self.make_target(t.w, t.h, t.opaque));
                     }
                     gl.bind_framebuffer(glow::FRAMEBUFFER, m.as_ref().map(|m| m.fbo));
                     gl.disable(glow::SCISSOR_TEST);
@@ -584,6 +645,18 @@ impl Renderer {
             gl.uniform_2_f32(p.loc(gl, "u_view_size").as_ref(), t.w as f32, t.h as f32);
             if let Some(m) = &c.mat {
                 self.params(&p, m, 2);
+            }
+            gl.uniform_1_f32(p.loc(gl, "u_px").as_ref(), if opts.chunky { k } else { 1.0 });
+            if effect == Effect::Posterize {
+                for (n, u) in &p.uniforms {
+                    match n.as_str() {
+                        "levels" if opts.levels != menu::Opts::new().levels => {
+                            gl.uniform_1_i32(Some(&u.loc), opts.levels)
+                        }
+                        "dithering" if !opts.dither => gl.uniform_1_i32(Some(&u.loc), 0),
+                        _ => {}
+                    }
+                }
             }
             let tex = match &c.tex {
                 Tex::White => self.white,
@@ -722,7 +795,15 @@ impl Renderer {
                 glow::PixelPackData::Slice(Some(&mut px)),
             );
         }
-        Some(Img { w: t.w as usize, h: t.h as usize, fmt: Fmt::Rgba8, levels: vec![px] })
+        let (w, h) = (t.w as usize, t.h as usize);
+        // The game expects its own size back, whatever the picture is rendered at.
+        let s = crate::camera::viewport_size(v);
+        let (ow, oh) = (s.x.max(2.0) as usize, s.y.max(2.0) as usize);
+        if (w, h) != (ow, oh) {
+            let at = |x: usize, y: usize| (((y * 2 + 1) * h / (oh * 2)) * w + (x * 2 + 1) * w / (ow * 2)) * 4;
+            px = (0..ow * oh).flat_map(|i| at(i % ow, i / ow)..at(i % ow, i / ow) + 4).map(|i| px[i]).collect();
+        }
+        Some(Img { w: ow, h: oh, fmt: Fmt::Rgba8, levels: vec![px] })
     }
 }
 pub fn read_viewport(v: &Obj) -> Option<Img> {

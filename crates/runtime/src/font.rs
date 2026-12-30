@@ -149,7 +149,12 @@ impl Font {
     }
     /// Glyph ids and pen advances. Above 20 px advances snap to whole pixels, carrying the remainder forward.
     pub fn shape(&self, text: &str, s: u32) -> Vec<(u16, f32)> {
-        let k = s as f32 / self.upem;
+        // Widths and kerning are rounded to 1/64 pixel the way FreeType and HarfBuzz do it.
+        let upem = self.upem as i64;
+        let scale = (((s as i64 * 64) << 16) + upem / 2) / upem;
+        let width = |v: f32| (((v as i64 * scale + 32) >> 6) + 512) >> 10;
+        let em = ((((scale * upem + 0x8000) >> 16) << 16) / upem) as i64;
+        let pair = |v: i16| (v as i64 * em + 0x8000) >> 16;
         let g: Vec<_> = text
             .chars()
             .map(|c| {
@@ -164,8 +169,8 @@ impl Font {
         let mut rest = 0.0;
         (0..g.len())
             .map(|i| {
-                let kern = g.get(i + 1).and_then(|n| self.kern.get(&(g[i].0, n.0))).copied().unwrap_or(0) as f32;
-                let a = (g[i].1 + kern) * k;
+                let kern = g.get(i + 1).and_then(|n| self.kern.get(&(g[i].0, n.0))).copied().unwrap_or(0);
+                let a = (width(g[i].1) + pair(kern)) as f32 / 64.0;
                 if s <= 20 {
                     return (g[i].0, a);
                 }
@@ -237,10 +242,19 @@ pub fn raster(o: &Obj, f: &Font, gid: u16, s: u32, sub: u8, outline: u32) -> Opt
         if pen.0.is_empty() {
             return None;
         }
-        let mut m = zeno::Mask::new(&pen.0);
-        m.origin(zeno::Origin::BottomLeft).offset([sub as f32 * 0.25, 0.0]);
-        let (mut px, p) = m.render();
-        let (mut w, mut h, mut left, mut top) = (p.width as usize, p.height as usize, p.left, p.top + p.height as i32);
+        let fix = |p: &zeno::Vector| ((p.x * 64.0).round() as i64 + sub as i64 * 16, (p.y * 64.0).round() as i64);
+        let mut ras = crate::gray::Raster::default();
+        for c in &pen.0 {
+            use zeno::Command::*;
+            match c {
+                MoveTo(p) => ras.move_to(fix(p)),
+                LineTo(p) => ras.line_to(fix(p)),
+                QuadTo(a, p) => ras.quad_to(fix(a), fix(p)),
+                CurveTo(a, b, p) => ras.cubic_to(fix(a), fix(b), fix(p)),
+                Close => ras.close(),
+            }
+        }
+        let crate::gray::Bitmap { mut px, mut w, mut h, mut left, mut top } = ras.finish()?;
         if outline > 0 {
             let mut st = zeno::Stroke::new(outline as f32 * 0.5);
             st.join(zeno::Join::Round).cap(zeno::Cap::Round);

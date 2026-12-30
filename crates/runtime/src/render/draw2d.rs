@@ -123,7 +123,13 @@ impl Pen<'_> {
         self.quad_f(tex, self.ctx.linear, r, uv, c);
     }
     fn quad_f(&mut self, tex: Tex, linear: bool, r: Rect2, uv: Rect2, c: Color) {
-        let (a, b, u, v) = (r.position, r.end(), uv.position, uv.end());
+        let (a, b, mut u, mut v) = (r.position, r.end(), uv.position, uv.end());
+        let s = crate::menu::scale();
+        if s.fract() != 0.0 && r.size.x != 0.0 && r.size.y != 0.0 {
+            // At uneven scales a pixel can sit exactly on the edge and read the neighbouring tile.
+            let by = Vector2::new(uv.size.x / (r.size.x * s).abs(), uv.size.y / (r.size.y * s).abs()) * 0.01;
+            (u, v) = (u + by, v - by);
+        }
         let k = |x, y, p, q| (Vector2::new(x, y), Vector2::new(p, q), c);
         self.geo(
             tex,
@@ -313,21 +319,30 @@ impl Pen<'_> {
             let Some(f) = font::get(&g.font) else { continue };
             let fx = g.fx.map_or(Vector2::ZERO, |f| f.at(at.x + g.x, g.ix, crate::scene::tree().time.get()));
             let x = at.x + g.x + fx.x;
-            let (px, sub) = if g.size <= 16 {
+            // Glyphs are drawn at the size they end up on screen, so text gains detail with the resolution.
+            let s = crate::menu::scale();
+            let size = ((g.size as f32 * s).round() as u32).max(1);
+            let x = x * s;
+            let (px, sub) = if size <= 16 {
                 let q = (x * 4.0 + 0.5).floor();
                 ((q / 4.0).floor(), (q.rem_euclid(4.0)) as u8)
-            } else if g.size <= 20 {
+            } else if size <= 20 {
                 let q = (x * 2.0 + 0.5).floor();
                 ((q / 2.0).floor(), (q.rem_euclid(2.0)) as u8 * 2)
             } else {
                 (x.round(), 0)
             };
-            if let Some(k) = font::raster(&g.font, &f, g.gid, g.size, sub, outline) {
+            if let Some(k) = font::raster(&g.font, &f, g.gid, size, sub, (outline as f32 * s).round() as u32) {
                 let p = font::PAGE as f32;
                 self.quad_f(
                     Tex::Glyphs(k.page),
                     false,
-                    Rect2::new(px + k.left as f32, (at.y + fx.y).round() - k.top as f32, k.w as f32, k.h as f32),
+                    Rect2::new(
+                        (px + k.left as f32) / s,
+                        (((at.y + fx.y) * s).round() - k.top as f32) / s,
+                        k.w as f32 / s,
+                        k.h as f32 / s,
+                    ),
                     Rect2::new(k.x as f32 / p, k.y as f32 / p, k.w as f32 / p, k.h as f32 / p),
                     c,
                 );
