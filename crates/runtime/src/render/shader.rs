@@ -63,6 +63,12 @@ pub struct Program {
     pub uniforms: FxHashMap<String, Uniform>,
     pub samplers: Vec<Sampler>,
     pub modes: Modes,
+    /// The run of draws and the material whose settings the program holds.
+    pub pass: std::cell::Cell<u64>,
+    pub mat: std::cell::Cell<u64>,
+    pub lit: std::cell::RefCell<Option<std::rc::Rc<Vec<u64>>>>,
+    /// Set for every object: model matrix, uneven scale, instancing and tint.
+    pub each: [Option<glow::UniformLocation>; 4],
     locs: std::cell::RefCell<FxHashMap<&'static str, Option<glow::UniformLocation>>>,
 }
 impl Program {
@@ -236,10 +242,26 @@ fn stage(s: &Source, vert: bool) -> String {
     }
     o
 }
+/// Depth alone, for objects whose material neither moves vertices nor leaves pixels out.
+pub fn depth() -> (String, String) {
+    let v = "#version 330 core
+invariant gl_Position;
+layout(location=0) in vec3 a_pos; layout(location=6) in mat4 i_xf;
+uniform mat4 u_model, u_view, u_proj; uniform float u_depth_bias; uniform bool u_inst;
+void main() {
+    mat4 MODEL_MATRIX = u_inst ? u_model * i_xf : u_model;
+    mat4 MODELVIEW_MATRIX = u_view * MODEL_MATRIX;
+    vec4 p = MODELVIEW_MATRIX * vec4(a_pos, 1.0);
+    if (u_depth_bias != 0.0) { p.xyz += p.xyz * u_depth_bias / dot(p.xyz, p.xyz); }
+    gl_Position = u_proj * p;
+}";
+    (v.into(), "#version 330 core\nvoid main() {}".into())
+}
 pub fn spatial(s: &Source) -> (String, String) {
     let pos = s.vertex.contains("POSITION")
         && fancy_regex::Regex::new(r"\bPOSITION\b").unwrap().is_match(&s.vertex).unwrap_or(false);
     let v = format!("{COMMON}
+invariant gl_Position;
 layout(location=0) in vec3 a_pos; layout(location=1) in vec3 a_nrm; layout(location=2) in vec4 a_tan; layout(location=3) in vec4 a_col; layout(location=4) in vec2 a_uv; layout(location=5) in vec2 a_uv2;
 layout(location=6) in mat4 i_xf; layout(location=10) in vec4 i_col; layout(location=11) in vec4 i_data;
 uniform mat4 u_facing, u_model, u_view, u_inv_view, u_proj, u_inv_proj; uniform mat4 u_shadow[4]; uniform vec4 u_shadow_bias; uniform float u_depth_bias; uniform bool u_inst, u_uneven, u_keep_scale; uniform int u_billboard; uniform vec4 u_tint; uniform float u_grow;
@@ -284,14 +306,14 @@ void main() {{
         vec3 N = normalize(v_normal), V = -normalize(v_vertex);
         if (u_sun) {{ lit(N, u_sun_dir.xyz, V, u_sun_col.rgb); v_sun_dl = v_dl; v_sun_sl = v_sl; v_dl = v_sl = vec3(0.0); }}
         for (int i = 0; i < u_dir_n; i++) lit(N, u_dir_dir[i].xyz, V, u_dir_col[i].rgb);
-        for (int i = 0; i < u_omni_n; i++) {{ vec3 r = u_omni_pos[i].xyz - v_vertex; float d = length(r); lit(N, r / d, V, u_omni_col[i].rgb * falloff(d, u_omni_pos[i].w, u_omni_ext[i].x)); }}
-        for (int i = 0; i < u_spot_n; i++) {{ vec3 r = u_spot_pos[i].xyz - v_vertex; float d = length(r); vec3 L = r / d; float ca = u_spot_dir[i].w, sc = max(dot(-L, u_spot_dir[i].xyz), ca), rim = max(0.0001, (1.0 - sc) / (1.0 - ca)); lit(N, L, V, u_spot_col[i].rgb * falloff(d, u_spot_pos[i].w, u_spot_ext[i].x) * (1.0 - pow(rim, u_spot_ext[i].y))); }}
+        for (int i = 0; i < u_omni_n; i++) {{ vec3 r = u_omni_pos[i].xyz - v_vertex; float d = length(r); if (d * u_omni_pos[i].w >= 1.0) continue; lit(N, r / d, V, u_omni_col[i].rgb * falloff(d, u_omni_pos[i].w, u_omni_ext[i].x)); }}
+        for (int i = 0; i < u_spot_n; i++) {{ vec3 r = u_spot_pos[i].xyz - v_vertex; float d = length(r); if (d * u_spot_pos[i].w >= 1.0) continue; vec3 L = r / d; float ca = u_spot_dir[i].w, sc = max(dot(-L, u_spot_dir[i].xyz), ca), rim = max(0.0001, (1.0 - sc) / (1.0 - ca)); lit(N, L, V, u_spot_col[i].rgb * falloff(d, u_spot_pos[i].w, u_spot_ext[i].x) * (1.0 - pow(rim, u_spot_ext[i].y))); }}
     }}
     gl_Position = {};
 }}", stage(s, true), s.body, s.vertex, if pos { "POSITION" } else { "u_proj * p" });
     let f = format!("{COMMON}
 in vec3 v_vertex, v_normal, v_tangent, v_binormal, v_opos, v_onrm; in vec4 v_color, v_shadow[4]; in vec2 v_uv, v_uv2; in vec3 v_dl, v_sl, v_sun_dl, v_sun_sl; uniform bool u_vertex_lit, u_sun; uniform vec4 u_sun_dir, u_sun_col; out vec4 o_color;
-uniform mat4 u_model, u_view, u_inv_view, u_proj, u_inv_proj; uniform bool u_unshaded, u_opaque, u_depth_only; uniform int u_diffuse, u_specular, u_tonemap; uniform float u_white, u_exposure;
+uniform mat4 u_model, u_view, u_inv_view, u_proj, u_inv_proj; uniform bool u_unshaded, u_opaque, u_depth_only, u_two_sided; uniform int u_diffuse, u_specular, u_tonemap; uniform float u_white, u_exposure;
 uniform int u_omni_n, u_spot_n, u_dir_n; uniform vec4 u_omni_pos[{LIGHTS}], u_omni_col[{LIGHTS}], u_spot_pos[{LIGHTS}], u_spot_col[{LIGHTS}], u_spot_dir[{LIGHTS}], u_dir_dir[4], u_dir_col[4]; uniform vec2 u_omni_ext[{LIGHTS}], u_spot_ext[{LIGHTS}];
 uniform vec4 u_ambient, u_fog; uniform vec4 u_fog_depth; uniform bool u_fog_on; uniform highp sampler2DShadow u_shadow_map; uniform float u_shadow_opacity; uniform vec4 u_shadow_split; uniform vec2 u_shadow_fade; uniform int u_shadow_n;
 vec3 ALBEDO = vec3(1.0), EMISSION = vec3(0.0), NORMAL, TANGENT, BINORMAL, VERTEX, VIEW, NORMAL_MAP = vec3(0.5); vec4 COLOR; vec2 UV, UV2, SCREEN_UV; float ALPHA = 1.0, METALLIC = 0.0, ROUGHNESS = 1.0, SPECULAR = 0.5, ALPHA_SCISSOR_THRESHOLD = -1.0, NORMAL_MAP_DEPTH = 1.0, AO = 1.0; bool FRONT_FACING;
@@ -323,7 +345,7 @@ void lit(vec3 N, vec3 L, vec3 V, vec3 col, float att, vec3 f0, float spec) {{
 }}
 float falloff(float d, float inv, float k) {{ float n = d * inv; n *= n; n *= n; n = max(1.0 - n, 0.0); return n * n * pow(max(d, 0.0001), -k); }}
 void main() {{
-    VERTEX = v_vertex; VIEW = -normalize(v_vertex); FRONT_FACING = gl_FrontFacing; NORMAL = v_normal; if (!gl_FrontFacing) NORMAL = -NORMAL; TANGENT = v_tangent; BINORMAL = v_binormal; COLOR = v_color; UV = v_uv; UV2 = v_uv2; SCREEN_UV = gl_FragCoord.xy / u_view_size;
+    VERTEX = v_vertex; VIEW = -normalize(v_vertex); FRONT_FACING = gl_FrontFacing; NORMAL = v_normal; if (u_two_sided && !gl_FrontFacing) NORMAL = -NORMAL; TANGENT = v_tangent; BINORMAL = v_binormal; COLOR = v_color; UV = v_uv; UV2 = v_uv2; SCREEN_UV = gl_FragCoord.xy / u_view_size;
     gd_fragment();
     if (ALPHA_SCISSOR_THRESHOLD >= 0.0) {{ if (ALPHA < ALPHA_SCISSOR_THRESHOLD) discard; ALPHA = 1.0; }}
     if (u_opaque) ALPHA = 1.0;
@@ -339,8 +361,8 @@ void main() {{
         if (u_vertex_lit) {{ dl = v_dl; sl = v_sl * f0; }}
         else {{
             for (int i = 0; i < u_dir_n; i++) lit(N, u_dir_dir[i].xyz, VIEW, u_dir_col[i].rgb, 1.0, f0, u_dir_col[i].a);
-            for (int i = 0; i < u_omni_n; i++) {{ vec3 r = u_omni_pos[i].xyz - VERTEX; float d = length(r); lit(N, r / d, VIEW, u_omni_col[i].rgb, falloff(d, u_omni_pos[i].w, u_omni_ext[i].x), f0, u_omni_col[i].a); }}
-            for (int i = 0; i < u_spot_n; i++) {{ vec3 r = u_spot_pos[i].xyz - VERTEX; float d = length(r); vec3 L = r / d; float ca = u_spot_dir[i].w, sc = max(dot(-L, u_spot_dir[i].xyz), ca), rim = max(0.0001, (1.0 - sc) / (1.0 - ca)); lit(N, L, VIEW, u_spot_col[i].rgb, falloff(d, u_spot_pos[i].w, u_spot_ext[i].x) * (1.0 - pow(rim, u_spot_ext[i].y)), f0, u_spot_col[i].a); }}
+            for (int i = 0; i < u_omni_n; i++) {{ vec3 r = u_omni_pos[i].xyz - VERTEX; float d = length(r); if (d * u_omni_pos[i].w >= 1.0) continue; lit(N, r / d, VIEW, u_omni_col[i].rgb, falloff(d, u_omni_pos[i].w, u_omni_ext[i].x), f0, u_omni_col[i].a); }}
+            for (int i = 0; i < u_spot_n; i++) {{ vec3 r = u_spot_pos[i].xyz - VERTEX; float d = length(r); if (d * u_spot_pos[i].w >= 1.0) continue; vec3 L = r / d; float ca = u_spot_dir[i].w, sc = max(dot(-L, u_spot_dir[i].xyz), ca), rim = max(0.0001, (1.0 - sc) / (1.0 - ca)); lit(N, L, VIEW, u_spot_col[i].rgb, falloff(d, u_spot_pos[i].w, u_spot_ext[i].x) * (1.0 - pow(rim, u_spot_ext[i].y)), f0, u_spot_col[i].a); }}
         }}
         if (lost) {{ dl = vec3(0.0); sl = vec3(0.0); }}
         c = (dl * alb + u_ambient.rgb * alb * AO) * (1.0 - METALLIC) + sl + to_lin(EMISSION);
@@ -436,7 +458,18 @@ pub fn build(gl: &glow::Context, s: &Source, src: (String, String)) -> Result<Pr
             };
             uniforms.insert(u.name.clone(), Uniform { loc, ty: u.ty.clone(), default });
         }
-        Ok(Program { id, uniforms, samplers, modes: s.modes, locs: Default::default() })
+        let each = ["u_model", "u_uneven", "u_inst", "u_tint"].map(|n| gl.get_uniform_location(id, n));
+        Ok(Program {
+            each,
+            id,
+            uniforms,
+            samplers,
+            modes: s.modes,
+            pass: Default::default(),
+            mat: Default::default(),
+            lit: Default::default(),
+            locs: Default::default(),
+        })
     }
 }
 

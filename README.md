@@ -36,24 +36,28 @@ the people who made the game.
 - The intro video, music, and positional sound
 - Whole-number scaling, with the website's wallpaper and frame around the
   picture when the window is larger than the game
-- Fullscreen with F11, or from the game's settings
-- A display settings menu on F1
+- Widescreen, fullscreen on F11, and any frame rate at normal game speed
+- Walking with WASD, the arrow keys or the mouse
+- A Discord status with the current room
+- Updates from inside the game
 
-## Display settings
+## Settings
 
-Press F1 in the game to open the menu, and F1 or Esc to close it. Everything
+Press F1 in the game to open the menu, and F1 or Esc to close it. The picture
 starts at the original look, and a button restores it.
 
-<img src="docs/settings.png?v=1" alt="The display settings menu open over the foyer" width="640">
+<img src="docs/settings.png?v=2" alt="The settings menu open over the ballroom in widescreen" width="640">
 
-- The game can be rendered at 320x240 up to 2880x2160, or at the size of the
-  window. The original is 640x480.
-- The frame rate follows the monitor. You can cap it, or turn vertical sync off
-  to go higher. The game runs at the same speed either way.
-- The posterize filter, dithering, fear vignette, TV filter, light shafts and
-  moonlight shadows each have a switch.
+- **Picture** sets the shape (4:3 up to 21:9, or the whole window without a
+  border), the resolution, the scaling, fullscreen, vertical sync and an FPS cap.
+  The game runs at the same speed at any frame rate.
+- **Effects** has a switch each for the posterize filter, dithering, fear
+  vignette, TV filter, light shafts and moonlight shadows.
+- **Game** has keyboard walking, the Discord status, and updates. Automatic
+  updates are off until you turn them on.
 
-The settings are kept in `display.cfg` next to the saves.
+The settings are kept in `display.cfg` next to the saves. On Linux, "Add to the
+app menu" makes a launcher. Wayland desktops take the taskbar icon from it.
 
 ## Install
 
@@ -85,7 +89,8 @@ OpenGL 3.3.
 The art, music and text belong to the game's authors and are not part of this
 project. On the first start the program downloads them (85 MB) from
 paradisechateau.com, checks them against a known SHA-256, and keeps them for
-later starts, which need no connection.
+later starts, which need no connection. Only the updater goes online after that,
+and only when you use it or turn on automatic updates.
 
 If the website has moved on to another version, the program looks for the
 original file in the Wayback Machine and accepts it only if the SHA-256 matches.
@@ -124,13 +129,13 @@ The program is then at `target/release/paradise-chateau`.
 | `crates/format` | Readers for the pack file, binary scenes and resources, and compiled GDScript |
 | `crates/recompiler` | Turns the 256 script classes in the pack into about 60,000 lines of Rust |
 | `crates/runtime` | Scenes, physics, navigation, animation, interface, text, OpenGL renderer, audio and video |
-| `crates/game` | The program itself: finds or downloads the data and starts the game |
+| `crates/game` | The program itself: finds or downloads the data, starts the game and installs updates |
 | `tools` | Scripts that produced the engine class tables and the licence list |
 
 The runtime was checked against the original game running in Godot 4.7.1, by
 driving both with the same input and comparing screenshots, positions and text
 in all 23 rooms. With both running frame by frame on the same software
-renderer, about 1 pixel in 19,000 differs.
+renderer, about 1 pixel in 14,000 differs.
 
 ## Known limitations
 

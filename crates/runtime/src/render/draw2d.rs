@@ -166,8 +166,9 @@ impl Pen<'_> {
     fn nine(&mut self, t: &Obj, dst: Rect2, src: Rect2, m: [f32; 4], modes: (i64, i64), center: bool, c: Color) {
         let xs = [0.0, m[0], (dst.size.x - m[2]).max(m[0]), dst.size.x];
         let ys = [0.0, m[1], (dst.size.y - m[3]).max(m[1]), dst.size.y];
-        let us = [0.0, m[0], src.size.x - m[2], src.size.x];
-        let vs = [0.0, m[1], src.size.y - m[3], src.size.y];
+        // When both margins do not fit, the far one loses its inner part.
+        let us = [0.0, m[0], src.size.x - (xs[3] - xs[2]), src.size.x];
+        let vs = [0.0, m[1], src.size.y - (ys[3] - ys[2]), src.size.y];
         // Splits a middle span into repeats for the tiling modes.
         let cut = |d0: f32, d1: f32, s0: f32, s1: f32, mode: i64| -> Vec<(f32, f32, f32, f32)> {
             let (d, s) = (d1 - d0, s1 - s0);

@@ -36,6 +36,8 @@ struct State {
     keys: RefCell<FxHashSet<i64>>,
     phys: RefCell<FxHashSet<i64>>,
     buttons: Cell<i64>,
+    /// Walking keys held down that no menu or text field wanted.
+    walk: Cell<u8>,
     mouse: Cell<Vector2>,
     handled: Cell<bool>,
     queue: RefCell<Vec<Obj>>,
@@ -229,6 +231,10 @@ fn event_call(o: &Obj, m: Name, a: &[Variant]) -> Option<Variant> {
 
 // Delivery
 
+/// Mouse buttons held down, one bit each.
+pub fn buttons() -> i64 {
+    S.with(|s| s.buttons.get())
+}
 pub fn queue(e: Obj) {
     S.with(|s| s.queue.borrow_mut().push(e));
 }
@@ -250,6 +256,17 @@ pub fn handled() {
 pub fn is_handled() -> bool {
     S.with(|s| s.handled.get())
 }
+/// Left, right, up and down as bits, from the arrow keys or the WASD position on any keyboard layout.
+fn walk_bit(k: i64) -> u8 {
+    thread_local!(static KEYS: [i64; 8] = ["A", "Left", "D", "Right", "W", "Up", "S", "Down"].map(keycode));
+    KEYS.with(|c| c.iter().position(|c| *c == k)).map_or(0, |i| 1 << i)
+}
+/// Direction asked for with the keyboard: x to the right, y down.
+pub fn walk() -> Vector2 {
+    let b = S.with(|s| s.walk.get());
+    let on = |i: u8| (b >> i & 3 != 0) as i32 as f32;
+    Vector2::new(on(2) - on(0), on(6) - on(4))
+}
 fn deliver(e: &Obj) {
     let down = is_down(e);
     if e.is(N::InputEventKey) {
@@ -260,6 +277,9 @@ fn deliver(e: &Obj) {
                 } else {
                     set.borrow_mut().remove(&k);
                 }
+            }
+            if !down {
+                s.walk.set(s.walk.get() & !walk_bit(e.pi(N::physical_keycode)));
             }
         });
     }
@@ -306,6 +326,10 @@ fn deliver(e: &Obj) {
         stage(&|n| n.n().unhandled_key.get(), N::_unhandled_key_input);
     }
     stage(&|n| n.n().unhandled.get(), N::_unhandled_input);
+    if down && e.is(N::InputEventKey) && !is_handled() {
+        let k = e.pi(N::physical_keycode);
+        S.with(|s| s.walk.set(s.walk.get() | walk_bit(k)));
+    }
 }
 /// Mouse position in a viewport's own coordinates.
 pub fn mouse_in(v: &Obj) -> Vector2 {
@@ -441,7 +465,7 @@ pub fn take_clipboard() -> Option<String> {
 pub fn display(m: Name, a: &[Variant]) -> Option<Variant> {
     Some(match m {
         N::window_set_mode => {
-            set_window_mode(a[0].int());
+            // The display settings menu decides about fullscreen, so the game's own saved choice is ignored.
             Nil
         }
         N::window_get_mode => Int(window_mode()),
@@ -450,7 +474,7 @@ pub fn display(m: Name, a: &[Variant]) -> Option<Variant> {
             Nil
         }
         N::clipboard_get => "".into(),
-        N::window_get_size | N::screen_get_size => Vector2i::new(640, 480).into(),
+        N::window_get_size | N::screen_get_size => crate::menu::view().into(),
         N::screen_get_position | N::window_get_position => Vector2i::new(0, 0).into(),
         N::get_primary_screen | N::window_get_current_screen => Int(0),
         N::screen_get_count => Int(1),

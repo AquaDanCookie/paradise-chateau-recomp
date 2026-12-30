@@ -227,6 +227,10 @@ fn make_ready(o: &Obj) {
     }
     native::ready(o);
     hook(o, N::_ready, &[]);
+    // The display settings menu replaces the game's own window and fullscreen choice.
+    if o.class.control && &*o.n().name.borrow() as &str == "DisplayModeRow" {
+        o.put(N::visible, false.into());
+    }
     emit(o, N::ready, &[]);
 }
 fn exit(o: &Obj) {

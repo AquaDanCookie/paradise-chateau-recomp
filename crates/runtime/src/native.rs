@@ -508,24 +508,27 @@ fn call3(o: &Obj, m: Name, a: &[Variant]) -> Option<Variant> {
         }
         N::look_at => {
             let g = gx(o);
-            let s = g.basis.scale();
+            let s = rs(o).1;
             let l = g.looking_at(
                 a[0].vec3(),
                 a.get(1).map_or(Vector3::UP, |u| u.vec3()),
                 a.get(2).is_some_and(|b| b.truthy()),
             );
-            set_global3(o, Transform3D::new(l.basis.scaled_local(s), g.origin));
+            set_global3(o, Transform3D::new(l.basis, g.origin));
+            // Putting the exact old scale back keeps rounding from adding up when this runs every frame.
+            set_rs(o, rs(o).0, s);
             Nil
         }
         N::look_at_from_position => {
             let g = Transform3D::new(Basis::IDENTITY, a[0].vec3());
-            let s = gx(o).basis.scale();
+            let s = rs(o).1;
             let l = g.looking_at(
                 a[1].vec3(),
                 a.get(2).map_or(Vector3::UP, |u| u.vec3()),
                 a.get(3).is_some_and(|b| b.truthy()),
             );
-            set_global3(o, Transform3D::new(l.basis.scaled_local(s), g.origin));
+            set_global3(o, Transform3D::new(l.basis, g.origin));
+            set_rs(o, rs(o).0, s);
             Nil
         }
         N::orthonormalize => {

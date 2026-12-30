@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.1.0] (2026-12-30)
+
+### Added
+
+- Widescreen. The picture can be 4:3, 16:9, 16:10, 21:9 or the shape of the
+  window, which leaves no border. Wider shapes show more of the room
+- Walking with WASD and the arrow keys
+- Discord status with the game's icon and the current room. It can be turned off
+  in the menu
+- An updater in the menu. It can also install new versions at every start, which
+  is off until you turn it on. Downloads are checked and removed afterwards
+- "Add to the app menu" on Linux, which also gives the window its taskbar icon
+
+### Changed
+
+- The front yard, the heaviest scene, went from about 95 to 570 FPS at the
+  original resolution on an RTX 3060
+- The menu has tabs, and the game's own window and fullscreen choice moved there
+- Fullscreen, the window's size and whether it was maximized are kept for the
+  next start
+
+### Fixed
+
+- After dragging a volume bar or turning an item, every click went to that same
+  control until the right button was pressed
+- The right half of the front door was dark. Mirrored objects were lit from the
+  wrong side
+- Dialogue choices sat one pixel off, and their lower edge was cut
+
 ## [1.0.2] (2026-12-30)
 
 ### Added

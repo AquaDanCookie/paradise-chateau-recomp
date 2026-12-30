@@ -371,6 +371,17 @@ pub fn flush_layout() {
     }
 }
 
+/// Lays everything out again after the picture changed its shape.
+pub fn view_changed() {
+    for o in tree().nodes().iter().filter(|o| o.alive() && o.class.control) {
+        if o.pb(N::top_level) || !o.n().parent().is_some_and(|p| p.class.canvas) {
+            size_changed(o);
+        }
+    }
+    flush_layout();
+    emit(&root(), N::size_changed, &[]);
+}
+
 // Rectangles
 
 fn parent_size(o: &Obj) -> Vector2 {
@@ -1305,6 +1316,11 @@ pub fn gui_event(e: &Obj) -> bool {
     if e.is(N::InputEventMouse) {
         let p = e.p(N::position).vec2();
         let h = pick_view(&root(), p);
+        // A script may keep a button's release to itself, so a grab only counts while another event could still end it.
+        let mine = if e.is(N::InputEventMouseButton) { 1 << e.pi(N::button_index) } else { 0 };
+        if input::buttons() & !mine == 0 && (mine == 0 || e.pb(N::pressed)) {
+            GRAB.with(|g| *g.borrow_mut() = None);
+        }
         let grab = GRAB.with(|g| g.borrow().clone()).filter(|g| g.alive() && g.n().inside.get());
         set_hover(match &grab {
             Some(g) if !h.as_ref().is_some_and(|h| Rc::ptr_eq(h, g)) => None,
@@ -1374,6 +1390,9 @@ pub fn cursor() -> i64 {
 }
 /// Re-evaluates hover after the interface moved under a still pointer.
 pub fn refresh_hover(p: Vector2) {
+    if input::buttons() == 0 {
+        GRAB.with(|g| *g.borrow_mut() = None);
+    }
     if GRAB.with(|g| g.borrow().is_none()) {
         set_hover(pick_view(&root(), p));
     }

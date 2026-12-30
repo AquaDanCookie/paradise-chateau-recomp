@@ -11,6 +11,7 @@ pub mod canvas;
 pub mod classdb;
 pub mod control;
 pub mod coroutine;
+pub mod discord;
 pub mod files;
 pub mod font;
 pub mod gen;
@@ -30,10 +31,13 @@ pub mod rand;
 pub mod render;
 pub mod resource;
 pub mod scene;
+#[cfg(target_os = "linux")]
+pub mod shortcut;
 pub mod text;
 pub mod texture;
 pub mod theme;
 pub mod tween;
+pub mod update;
 pub mod video;
 
 use std::cell::{Cell, RefCell};

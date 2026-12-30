@@ -1,5 +1,7 @@
 //! Display settings and the Dear ImGui menu that edits them. Every default matches the original game.
-use crate::{err, input, render};
+use crate::update::{State, Updater};
+use crate::variant::Vector2i;
+use crate::{err, render};
 use glow::HasContext;
 use imgui::{Condition, DrawCmd, DrawCmdParams, DrawIdx, DrawVert, Key, StyleColor, Ui};
 use std::cell::Cell;
@@ -13,8 +15,43 @@ const CAPS: [u32; 11] = [0, 30, 60, 75, 90, 120, 144, 165, 240, 300, 360];
 const WINDOWS: [(u32, u32); 8] =
     [(640, 480), (1280, 720), (1280, 960), (1600, 900), (1600, 1200), (1920, 1080), (1920, 1440), (2560, 1440)];
 
+/// The shape of the picture. Wider ones show more of the room at the sides.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Shape {
+    Original,
+    Wide,
+    Tall,
+    Ultra,
+    Window,
+}
+const SHAPES: [(Shape, &str, &str); 5] = [
+    (Shape::Original, "4:3", "4:3 (original)"),
+    (Shape::Wide, "16:9", "16:9"),
+    (Shape::Tall, "16:10", "16:10"),
+    (Shape::Ultra, "21:9", "21:9"),
+    (Shape::Window, "window", "Fill the whole window"),
+];
+impl Shape {
+    pub fn ratio(self, window: f32) -> f32 {
+        match self {
+            Self::Original => 4.0 / 3.0,
+            Self::Wide => 16.0 / 9.0,
+            Self::Tall => 1.6,
+            Self::Ultra => 64.0 / 27.0,
+            Self::Window => window.clamp(4.0 / 3.0, 3.0),
+        }
+    }
+}
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Opts {
+    pub shape: Shape,
+    pub full: bool,
+    pub max: bool,
+    /// Walk with WASD and the arrow keys.
+    pub keys: bool,
+    pub discord: bool,
+    /// Look for a new version at every start and install it.
+    pub update: bool,
     /// Rendered height in pixels, or 0 to follow the window.
     pub height: u32,
     /// Fill the window instead of scaling in whole steps.
@@ -43,6 +80,12 @@ pub struct Opts {
 impl Opts {
     pub const fn new() -> Self {
         Self {
+            shape: Shape::Original,
+            full: false,
+            max: false,
+            keys: true,
+            discord: true,
+            update: false,
             height: 480,
             fill: false,
             border: true,
@@ -69,10 +112,16 @@ impl Opts {
         let flag = |f: &mut bool| v.parse().map(|b| *f = b).is_ok();
         let put = |to: &mut u32, n: Option<u32>| n.map(|n| *to = n).is_some();
         match key {
+            "shape" => SHAPES.iter().find(|s| s.1 == v).map(|s| self.shape = s.0).is_some(),
+            "fullscreen" => flag(&mut self.full),
+            "maximized" => flag(&mut self.max),
+            "walk_with_keys" => flag(&mut self.keys),
+            "discord" => flag(&mut self.discord),
+            "auto_update" => flag(&mut self.update),
             "height" => put(&mut self.height, num(240, 2160)),
             "fill" => flag(&mut self.fill),
             "border" => flag(&mut self.border),
-            "window" => v
+            "window_size" => v
                 .split_once('x')
                 .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
                 .filter(|(w, h)| (320..=16384).contains(w) && (240..=16384).contains(h))
@@ -98,11 +147,17 @@ impl Opts {
     fn text(&self) -> String {
         let mut t = String::new();
         let mut put = |k: &str, v: &dyn std::fmt::Display| t += &format!("{k}={v}\n");
+        put("shape", &SHAPES.iter().find(|s| s.0 == self.shape).unwrap().1);
+        put("fullscreen", &self.full);
+        put("maximized", &self.max);
+        put("walk_with_keys", &self.keys);
+        put("discord", &self.discord);
+        put("auto_update", &self.update);
         put("height", &self.height);
         put("fill", &self.fill);
         put("border", &self.border);
         if self.window.0 > 0 {
-            put("window", &format!("{}x{}", self.window.0, self.window.1));
+            put("window_size", &format!("{}x{}", self.window.0, self.window.1));
         }
         put("vsync", &self.vsync);
         put("fps_cap", &self.cap);
@@ -122,6 +177,7 @@ impl Opts {
     }
 }
 thread_local! {
+    static VIEW: Cell<Vector2i> = const { Cell::new(Vector2i { x: 640, y: 480 }) };
     static OPTS: Cell<Opts> = const { Cell::new(Opts::new()) };
     /// Asks an open drop-down list to close.
     static FOLD: Cell<bool> = const { Cell::new(false) };
@@ -132,6 +188,14 @@ pub fn opts() -> Opts {
 }
 pub fn set_opts(o: Opts) {
     OPTS.with(|c| c.set(o));
+}
+/// The game's own picture size, before scaling. The original is 640x480.
+pub fn view() -> Vector2i {
+    VIEW.with(|v| v.get())
+}
+/// True when the size changed.
+pub fn set_view(v: Vector2i) -> bool {
+    VIEW.with(|c| c.replace(v)) != v
 }
 /// Rendered pixels per game pixel.
 pub fn scale() -> f32 {
@@ -158,7 +222,7 @@ pub fn load() {
     set_opts(o);
 }
 fn save(to: &Path) {
-    let done = to.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(to, opts().text()));
+    let done = crate::files::replace(to, opts().text().as_bytes());
     if let Err(e) = done {
         err(&format!("cannot save the display settings: {e}"));
     }
@@ -168,6 +232,7 @@ fn save(to: &Path) {
 #[derive(Default)]
 pub struct Wish {
     pub resize: Option<(u32, u32)>,
+    pub restart: bool,
 }
 pub struct Menu {
     ctx: imgui::Context,
@@ -178,6 +243,7 @@ pub struct Menu {
     closing: bool,
     saved: Opts,
     since: Instant,
+    news: Option<Instant>,
     last: Instant,
 }
 struct Gpu {
@@ -219,13 +285,29 @@ impl Menu {
             (StyleColor::Header, red(0.7, 1.0)),
             (StyleColor::HeaderHovered, red(0.9, 1.0)),
             (StyleColor::HeaderActive, red(1.1, 1.0)),
+            (StyleColor::Tab, [0.16, 0.13, 0.13, 1.0]),
+            (StyleColor::TabHovered, red(0.9, 1.0)),
+            (StyleColor::TabActive, red(0.8, 1.0)),
+            (StyleColor::TabUnfocused, [0.16, 0.13, 0.13, 1.0]),
+            (StyleColor::TabUnfocusedActive, red(0.6, 1.0)),
             (StyleColor::NavHighlight, red(1.6, 1.0)),
         ] {
             s[c] = v;
         }
         let base = *ctx.style();
         let now = Instant::now();
-        Self { ctx, base, zoom: 0.0, gpu: None, open: false, closing: false, saved: opts(), since: now, last: now }
+        Self {
+            ctx,
+            base,
+            zoom: 0.0,
+            gpu: None,
+            open: false,
+            closing: false,
+            saved: opts(),
+            since: now,
+            news: None,
+            last: now,
+        }
     }
     pub fn is_open(&self) -> bool {
         self.open
@@ -318,14 +400,21 @@ impl Menu {
     }
 
     /// Lays out and draws the menu over the finished window contents.
-    pub fn draw(&mut self, w: i32, h: i32, fps: f64) -> Wish {
+    pub fn draw(&mut self, w: i32, h: i32, fps: f64, up: &Updater) -> Wish {
         let mut wish = Wish::default();
         let now = Instant::now();
         let dt = (now - self.last).max(Duration::from_micros(100));
         self.last = now;
         let o = opts();
         let hint = !o.known && !crate::app::scripted() && (now - self.since).as_secs() < 12;
-        if !(self.open || o.show_fps || hint) {
+        // Says once, for a while, that an update waits for a restart.
+        let news = match up.state() {
+            State::Ready(v) => Some((v, self.news.get_or_insert(now).elapsed().as_secs() < 15)),
+            _ => None,
+        };
+        let news = news.filter(|n| n.1).map(|n| n.0);
+        if !(self.open || o.show_fps || hint || news.is_some()) {
+            self.store();
             return wish;
         }
         let zoom = (h as f32 / 720.0).round().clamp(1.0, 4.0);
@@ -350,13 +439,20 @@ impl Menu {
         let mut open = self.open;
         let ui = self.ctx.new_frame();
         if open && !(self.closing && !fold) {
-            wish.resize = settings(ui, zoom, (w, h), fps, &mut open);
+            settings(ui, zoom, (w, h), fps, &mut open, up, &mut wish);
         }
         if o.show_fps {
             note(ui, [8.0 * zoom, 8.0 * zoom], "fps", &format!("{fps:.0} FPS"));
         }
-        if hint && !self.open {
-            note(ui, [8.0 * zoom, h as f32 - 36.0 * zoom], "hint", "F1: display settings");
+        if let Some(v) = news.filter(|_| !self.open) {
+            note(
+                ui,
+                [8.0 * zoom, h as f32 - 36.0 * zoom],
+                "news",
+                &format!("Updated to {v}. It starts with the next launch."),
+            );
+        } else if hint && !self.open {
+            note(ui, [8.0 * zoom, h as f32 - 36.0 * zoom], "hint", "F1: settings");
         }
         FOLD.with(|f| f.set(false));
         // The menu goes one frame after its list.
@@ -394,11 +490,11 @@ fn note(ui: &Ui, at: [f32; 2], id: &str, text: &str) {
         )
         .build(|| ui.text(text));
 }
-fn size_name(h: u32) -> String {
+fn size_name(h: u32, shape: f32) -> String {
+    let note = if h == 480 { " (original)" } else { "" };
     match h {
         0 => "Match the window".into(),
-        480 => "640 x 480 (original)".into(),
-        h => format!("{} x {h}", h * 4 / 3),
+        h => format!("{} x {h}{note}", (h as f32 * shape).round()),
     }
 }
 fn cap_name(c: u32) -> String {
@@ -436,83 +532,152 @@ fn tip(ui: &Ui, text: &str) {
     }
 }
 
-fn settings(ui: &Ui, zoom: f32, win: (i32, i32), fps: f64, open: &mut bool) -> Option<(u32, u32)> {
+fn settings(ui: &Ui, zoom: f32, win: (i32, i32), fps: f64, open: &mut bool, up: &Updater, wish: &mut Wish) {
     let mut o = opts();
-    let mut resize = None;
     let width = (400.0 * zoom).min(win.0 as f32 - 16.0);
-    ui.window("Display settings")
+    ui.window("Settings")
         .opened(open)
         .position([16.0 * zoom, 16.0 * zoom], Condition::Appearing)
         .size_constraints([width, 0.0], [width, (win.1 as f32 - 32.0 * zoom).max(120.0)])
         .flags(imgui::WindowFlags::ALWAYS_AUTO_RESIZE | imgui::WindowFlags::NO_COLLAPSE)
         .build(|| {
             let _w = ui.push_item_width(200.0 * zoom);
-            section(ui, "Picture");
-            pick(ui, "Resolution", &mut o.height, &HEIGHTS, size_name);
-            tip(ui, "How many pixels the game renders.\nHigher is sharper and needs a faster graphics card.");
-            pick(ui, "Scaling", &mut o.fill, &[false, true], |f| {
-                if f { "Fill the window" } else { "Whole steps (original)" }.into()
-            });
-            tip(
-                ui,
-                "Whole steps keep every game pixel the same size.\nFilling uses all of the window's height or width.",
-            );
-            let mut full = input::window_mode() >= 3;
-            if !full {
-                let mut now = (win.0 as u32, win.1 as u32);
-                if pick(ui, "Window size", &mut now, &WINDOWS, |s| format!("{} x {}", s.0, s.1)) {
-                    resize = Some(now);
-                    o.window = now;
+            if let Some(_t) = ui.tab_bar("tabs") {
+                if let Some(_t) = ui.tab_item("Picture") {
+                    picture(ui, &mut o, win, fps, wish);
+                }
+                if let Some(_t) = ui.tab_item("Effects") {
+                    effects(ui, &mut o);
+                }
+                if let Some(_t) = ui.tab_item("Game") {
+                    game(ui, &mut o, up, wish);
                 }
             }
-            if ui.checkbox("Fullscreen (F11)", &mut full) {
-                input::set_window_mode(if full { 3 } else { 0 });
-            }
-            ui.checkbox("Border art around the picture", &mut o.border);
-
-            section(ui, "Frame rate");
-            ui.checkbox("Vertical sync", &mut o.vsync);
-            tip(ui, "Waits for the monitor, which stops tearing.\nTurn it off to go above the monitor's refresh rate.");
-            let all: Vec<u32> = CAPS.iter().copied().chain((!CAPS.contains(&o.cap)).then_some(o.cap)).collect();
-            pick(ui, "FPS cap", &mut o.cap, &all, cap_name);
-            if o.cap > 0 {
-                ui.slider_config("Custom cap", 15, 360).flags(imgui::SliderFlags::ALWAYS_CLAMP).build(&mut o.cap);
-            }
-            ui.checkbox("Smooth characters above 60 FPS", &mut o.smooth);
-            tip(
-                ui,
-                "The game moves its characters 60 times per second.\nThis draws them in between on faster monitors.",
-            );
-            ui.checkbox("Show FPS", &mut o.show_fps);
-            ui.same_line();
-            ui.text_disabled(format!("now {fps:.0}"));
-
-            section(ui, "Effects");
-            ui.checkbox("Posterize (limited colours)", &mut o.posterize);
-            ui.disabled(!o.posterize, || {
-                ui.slider_config("Colour steps", 2, 32).flags(imgui::SliderFlags::ALWAYS_CLAMP).build(&mut o.levels);
-                tip(ui, "The game uses 12.");
-                ui.checkbox("Dithering", &mut o.dither);
-            });
-            ui.checkbox("Fear vignette", &mut o.vignette);
-            ui.checkbox("TV filter in the arcade game", &mut o.crt);
-            ui.checkbox("Light shafts at the windows", &mut o.shafts);
-            ui.checkbox("Moonlight shadows", &mut o.shadows);
-            ui.disabled(o.height == 480, || {
-                ui.checkbox("Keep the original pattern size", &mut o.chunky);
-            });
-            tip(ui, "Dither dots and TV lines stay as large as at 640 x 480\nwhen the resolution is higher.");
-
             ui.separator();
-            ui.checkbox("Pause the game while this is open", &mut o.freeze);
-            if ui.button("Restore the original settings") {
-                o = Opts { known: true, window: o.window, ..Opts::new() };
+            if ui.button("Restore the original look") {
+                o = Opts {
+                    known: true,
+                    window: o.window,
+                    max: o.max,
+                    full: o.full,
+                    keys: o.keys,
+                    discord: o.discord,
+                    update: o.update,
+                    ..Opts::new()
+                };
             }
             ui.same_line();
             ui.text_disabled("F1 or Esc closes");
         });
     set_opts(o);
-    resize
+}
+fn picture(ui: &Ui, o: &mut Opts, win: (i32, i32), fps: f64, wish: &mut Wish) {
+    ui.spacing();
+    let all = SHAPES.map(|s| s.0);
+    pick(ui, "Shape", &mut o.shape, &all, |s| SHAPES.iter().find(|x| x.0 == s).unwrap().2.into());
+    tip(ui, "Wider shapes show more of the room at the sides.\nFilling the window leaves no border around the game.");
+    pick(ui, "Resolution", &mut o.height, &HEIGHTS, |h| size_name(h, o.shape.ratio(win.0 as f32 / win.1 as f32)));
+    tip(ui, "How many pixels the game renders.\nHigher is sharper and needs a faster graphics card.");
+    ui.disabled(o.shape == Shape::Window, || {
+        pick(ui, "Scaling", &mut o.fill, &[false, true], |f| {
+            if f { "As large as fits" } else { "Whole steps (original)" }.into()
+        });
+        tip(ui, "Whole steps keep every game pixel the same size.");
+        ui.checkbox("Border art around the picture", &mut o.border);
+    });
+    ui.checkbox("Fullscreen (F11)", &mut o.full);
+    if !o.full {
+        let mut now = (win.0 as u32, win.1 as u32);
+        if pick(ui, "Window size", &mut now, &WINDOWS, |s| format!("{} x {}", s.0, s.1)) {
+            wish.resize = Some(now);
+        }
+    }
+
+    section(ui, "Frame rate");
+    ui.checkbox("Vertical sync", &mut o.vsync);
+    tip(ui, "Waits for the monitor, which stops tearing.\nTurn it off to go above the monitor's refresh rate.");
+    let all: Vec<u32> = CAPS.iter().copied().chain((!CAPS.contains(&o.cap)).then_some(o.cap)).collect();
+    pick(ui, "FPS cap", &mut o.cap, &all, cap_name);
+    if o.cap > 0 {
+        ui.slider_config("Custom cap", 15, 360).flags(imgui::SliderFlags::ALWAYS_CLAMP).build(&mut o.cap);
+    }
+    ui.checkbox("Smooth characters above 60 FPS", &mut o.smooth);
+    tip(ui, "The game moves its characters 60 times per second.\nThis draws them in between on faster monitors.");
+    ui.checkbox("Show FPS", &mut o.show_fps);
+    ui.same_line();
+    ui.text_disabled(format!("now {fps:.0}"));
+}
+fn effects(ui: &Ui, o: &mut Opts) {
+    ui.spacing();
+    ui.checkbox("Posterize (limited colours)", &mut o.posterize);
+    ui.disabled(!o.posterize, || {
+        ui.slider_config("Colour steps", 2, 32).flags(imgui::SliderFlags::ALWAYS_CLAMP).build(&mut o.levels);
+        tip(ui, "The game uses 12.");
+        ui.checkbox("Dithering", &mut o.dither);
+    });
+    ui.checkbox("Fear vignette", &mut o.vignette);
+    ui.checkbox("TV filter in the arcade game", &mut o.crt);
+    ui.checkbox("Light shafts at the windows", &mut o.shafts);
+    ui.checkbox("Moonlight shadows", &mut o.shadows);
+    tip(ui, "The moon stands behind the chateau, so its shadow falls\nacross the front yard. Off leaves the yard evenly lit.");
+    ui.disabled(o.height == 480, || {
+        ui.checkbox("Keep the original pattern size", &mut o.chunky);
+    });
+    tip(ui, "Dither dots and TV lines stay as large as at 640 x 480\nwhen the resolution is higher.");
+}
+fn game(ui: &Ui, o: &mut Opts, up: &Updater, wish: &mut Wish) {
+    ui.spacing();
+    ui.checkbox("Walk with WASD and the arrow keys", &mut o.keys);
+    ui.checkbox("Pause the game while this is open", &mut o.freeze);
+    ui.checkbox("Show the game on my Discord profile", &mut o.discord);
+    #[cfg(target_os = "linux")]
+    {
+        thread_local!(static DONE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+        if ui.button("Add to the app menu") {
+            let t = crate::shortcut::install().map_or_else(|e| e, |_| "Added.".into());
+            DONE.with(|d| *d.borrow_mut() = t);
+        }
+        tip(ui, "Makes a launcher for this copy, which also gives\nthe window its icon in the taskbar.");
+        DONE.with(|d| {
+            if !d.borrow().is_empty() {
+                ui.same_line();
+                ui.text_disabled(&*d.borrow());
+            }
+        });
+    }
+
+    section(ui, "Updates");
+    ui.text(format!("Version {}", up.version));
+    ui.checkbox("Update automatically at every start", &mut o.update);
+    tip(
+        ui,
+        "Asks GitHub for a newer version, installs it and removes the download.\nIt is used from the next start on.",
+    );
+    let state = up.state();
+    ui.disabled(up.busy(), || {
+        if let State::Available(v) = &state {
+            if ui.button(format!("Install version {v}")) {
+                (up.run)(true);
+            }
+        } else if matches!(state, State::Ready(_)) {
+            if ui.button("Restart now") {
+                wish.restart = true;
+            }
+            tip(ui, "Anything since the last save point is lost.");
+        } else if ui.button("Check for updates") {
+            (up.run)(false);
+        }
+    });
+    let text = match state {
+        State::Idle => return,
+        State::Checking => "Checking...".into(),
+        State::Newest => "This is the newest version.".into(),
+        State::Available(_) => "A newer version is out.".into(),
+        State::Loading(p) => format!("Downloading, {p}%"),
+        State::Ready(v) => format!("Version {v} is installed."),
+        State::Failed(e) => e,
+    };
+    ui.text_wrapped(text);
 }
 
 const VERT: &str = "#version 330 core
@@ -612,7 +777,14 @@ mod tests {
     #[test]
     fn settings_survive_saving() {
         let mut a = Opts::new();
-        for (k, v) in [("height", "1440"), ("fps_cap", "144"), ("window", "1920x1080"), ("posterize", "false")] {
+        for (k, v) in [
+            ("height", "1440"),
+            ("shape", "16:9"),
+            ("fullscreen", "true"),
+            ("fps_cap", "144"),
+            ("window_size", "1920x1080"),
+            ("posterize", "false"),
+        ] {
             assert!(a.set(k, v), "{k}");
         }
         let mut b = Opts::new();
@@ -626,7 +798,7 @@ mod tests {
     fn nonsense_is_ignored() {
         let mut a = Opts::new();
         for (k, v) in
-            [("height", "7"), ("height", "x"), ("fps_cap", "3"), ("levels", "0"), ("window", "1x1"), ("a", "1")]
+            [("height", "7"), ("height", "x"), ("fps_cap", "3"), ("levels", "0"), ("window_size", "1x1"), ("a", "1")]
         {
             assert!(!a.set(k, v), "{k}={v}");
         }

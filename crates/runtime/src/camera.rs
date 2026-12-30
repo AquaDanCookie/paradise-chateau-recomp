@@ -81,7 +81,7 @@ pub fn handler(c: Name) -> Option<&'static Handler> {
         call: Some(view_call),
         get: Some(|o, n| {
             Some(match n {
-                N::size if is_root(o) => Vector2i::new(640, 480).into(),
+                N::size if is_root(o) => crate::menu::view().into(),
                 N::canvas_transform => canvas2d(o).into(),
                 _ => return None,
             })
@@ -122,7 +122,8 @@ fn make_current(o: &Obj) {
 }
 pub fn viewport_size(v: &Obj) -> Vector2 {
     if is_root(v) {
-        Vector2::new(640.0, 480.0)
+        let v = crate::menu::view();
+        Vector2::new(v.x as f32, v.y as f32)
     } else {
         v.p(N::size).vec2()
     }

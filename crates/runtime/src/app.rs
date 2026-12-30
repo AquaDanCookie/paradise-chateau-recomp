@@ -43,6 +43,7 @@ pub struct Options {
     pub load: Load,
     pub program: Program,
     pub user_dir: std::path::PathBuf,
+    pub update: crate::update::Updater,
 }
 const TITLE: &str = "Paradise Chateau";
 const W: i32 = 640;
@@ -171,6 +172,52 @@ fn stage(physics: bool, delta: f64, script: Option<&mut Script>) {
     settle();
     tree().flush_deletes();
 }
+/// Walks with the keyboard, through the same calls the game makes while the mouse is held.
+fn walk() {
+    thread_local!(static LAST: std::cell::Cell<Option<(Vector2, Vector3, Vector3)>> = const { std::cell::Cell::new(None) });
+    let stick = if menu::opts().keys { input::walk() } else { Vector2::ZERO };
+    let last = LAST.with(|l| l.take());
+    if stick == Vector2::ZERO && last.is_none() {
+        return;
+    }
+    let go = || {
+        let p = player()?;
+        let c = try_get(&p, name("input_controller"))?.obj()?.clone();
+        let k = try_get(&c, name("camera"))?.obj()?.clone();
+        let s = try_get(&c, name("movement_scheme"))?.obj()?.clone();
+        // A dialogue keeps input to itself without locking the player.
+        let talks = |n: &Obj| {
+            n.n().kids().iter().any(|k| try_get(k, name("will_block_other_input")).is_some_and(|v| v.truthy()))
+        };
+        if tree().paused.get()
+            || callv(&c, name("is_input_locked"), &[]).truthy()
+            || talks(&root())
+            || tree().current.borrow().as_ref().is_some_and(talks)
+        {
+            callv(&p, name("stop_direct_move"), &[]);
+            return None;
+        }
+        if stick == Vector2::ZERO {
+            callv(&p, name("stop_direct_move"), &[]);
+            return None;
+        }
+        let ahead = -gp(&k, N::global_basis).basis().col(2);
+        let dir = match last {
+            // The game cuts between cameras. Keep walking the same way until the keys change.
+            Some((old, dir, was)) if old == stick && was.dot(ahead) < 0.97 => return Some((stick, dir, was)),
+            _ => callv(&s, name("_joystick_direction"), &[(&p).into(), (&k).into(), stick.into()]).vec3(),
+        };
+        Some((stick, dir, ahead))
+    };
+    let now = go();
+    if let (Some((_, dir, _)), Some(p)) = (now, player()) {
+        if let Some(c) = try_get(&p, name("input_controller")).and_then(|c| c.obj().cloned()) {
+            callv(&c, name("_clear_press_state"), &[]);
+            callv(&c, name("_apply_move"), &[dir.into(), 1.0.into()]);
+        }
+    }
+    LAST.with(|l| l.set(now));
+}
 thread_local! {
     /// Where the characters stood before the last game step.
     static BEFORE: std::cell::RefCell<Vec<(u64, Vector3)>> = const { std::cell::RefCell::new(vec![]) };
@@ -210,6 +257,7 @@ fn advance(delta: f64, steps: u32, script: Option<&mut Script>) {
             physics3::step_areas();
         }
         settle();
+        walk();
         stage(true, STEP * scale, None);
         nav::sync();
         t.in_physics.set(false);
@@ -268,6 +316,7 @@ impl Script {
             let mut next = true;
             match c[0].as_str() {
                 "wait" => self.wait = f(1) as u32,
+                "down" | "up" => key(input::keycode(&c[1]), input::keycode(&c[1]), c[0] == "down", false, None),
                 "sleep" => self.until = Some(Instant::now() + std::time::Duration::from_secs_f32(f(1))),
                 "sample" => println!(
                     "SAMPLE {} real {:.3} game {:.3} steps {} frames {} player {}",
@@ -400,7 +449,11 @@ impl Script {
                 }
                 "window" => SNAP.with(|w| *w.borrow_mut() = Some(c[1].clone())),
                 "size" => SIZE.with(|w| w.set(Some((f(1) as u32, f(2) as u32)))),
-                "mode" => input::set_window_mode(f(1) as i64),
+                "mode" => {
+                    let mut o = menu::opts();
+                    o.full = f(1) >= 3.0;
+                    menu::set_opts(o);
+                }
                 "seed" => crate::rand::seed(f(1) as u64),
                 "rand" => println!("RAND {}", crate::rand::next()),
                 "clock" => println!("CLOCK {} {}", tree().frames.get(), tree().time.get()),
@@ -431,6 +484,28 @@ impl Script {
 fn player() -> Option<Obj> {
     let m = tree().current.borrow().clone()?;
     try_get(&m, name("player"))?.obj().cloned()
+}
+/// What the player is doing, for their Discord profile.
+fn whereabouts() -> String {
+    let room = tree().current.borrow().clone().and_then(|m| try_get(&m, name("_current_level"))?.obj().cloned());
+    let Some(room) = room else { return "In the main menu".into() };
+    // Node names look like "BasementLanding". Hidden rooms and puzzle doors keep their secret.
+    let n = room.n().name.borrow().to_string();
+    let words = n.chars().fold(String::new(), |mut s, c| {
+        if c.is_uppercase() && !s.is_empty() {
+            s.push(' ');
+        }
+        s.extend(c.to_lowercase());
+        s
+    });
+    match words.as_str() {
+        "exterior front" => "In the front yard".into(),
+        "exterior rear" => "Behind the chateau".into(),
+        w if w.contains("secret") || w.contains("puzzle") || w.contains(|c: char| c.is_ascii_digit()) => {
+            "Exploring the chateau".into()
+        }
+        w => format!("In the {w}"),
+    }
 }
 /// Screen position a script command refers to.
 fn place(c: &[String]) -> Option<Vector2> {
@@ -630,6 +705,9 @@ struct App {
     error: Option<String>,
     touch: Option<u64>,
     menu: Option<menu::Menu>,
+    update: crate::update::Updater,
+    restart: bool,
+    discord: Option<crate::discord::Presence>,
     /// The left button went down on the game rather than on the menu.
     held: bool,
     /// When the next frame is due under the FPS cap.
@@ -672,6 +750,12 @@ impl App {
                 };
                 self.border = f.border.and_then(|(a, b)| t(&a).zip(t(&b)));
                 self.menu = Some(menu::Menu::new());
+                if !scripted() {
+                    self.discord = Some(crate::discord::Presence::new());
+                    if menu::opts().update {
+                        (self.update.run)(true);
+                    }
+                }
                 self.last = Instant::now();
                 return Ok(());
             }
@@ -691,22 +775,34 @@ impl App {
         }
         g.surface.swap_buffers(&g.ctx).map_err(|e| e.to_string())
     }
-    /// Where the picture sits in the window: whole-number scaling of 640x480 when it fits, unless the player wants it
-    /// to fill the window.
+    /// Where the picture sits in the window: whole-number scaling when it fits, unless the player wants it to fill
+    /// the window.
     fn layout(&self) -> (i32, i32, (i32, i32, i32, i32), bool) {
+        let o = menu::opts();
         let s = self.gfx.as_ref().map_or((W as u32, H as u32).into(), |g| g.window.inner_size());
         let (w, h) = (s.width.max(1) as i32, s.height.max(1) as i32);
-        let fit = (w as f32 / W as f32).min(h as f32 / H as f32);
-        let k = if fit >= 1.0 && !menu::opts().fill { fit.floor() } else { fit };
-        let (dw, dh) = ((W as f32 * k) as i32, (H as f32 * k) as i32);
+        let shape = o.shape.ratio(w as f32 / h as f32);
+        let view = Vector2i::new((H as f32 * shape).round() as i32, H);
+        let fit = (w as f32 / view.x as f32).min(h as f32 / H as f32);
+        let k = if fit >= 1.0 && !o.fill && o.shape != menu::Shape::Window { fit.floor() } else { fit };
+        // Rounding may leave a pixel over, which would show as a line at the edge.
+        let near = |a: f32, b: i32| if (a - b as f32).abs() < 2.0 { b } else { a as i32 };
+        let (dw, dh) = (near(view.x as f32 * k, w), near(H as f32 * k, h));
+        if menu::set_view(view) {
+            control::view_changed();
+        }
         menu::rescale(dh);
-        let rendered = (W as f32 * menu::scale()).round() as i32;
+        let rendered = (view.x as f32 * menu::scale()).round() as i32;
         let smooth = dw % rendered != 0;
         (w, h, ((w - dw) / 2, (h - dh) / 2, dw, dh), smooth)
     }
     fn to_game(&self, x: f64, y: f64) -> Vector2 {
         let (_, _, d, _) = self.layout();
-        Vector2::new((x as f32 - d.0 as f32) * W as f32 / d.2 as f32, (y as f32 - d.1 as f32) * H as f32 / d.3 as f32)
+        let v = menu::view();
+        Vector2::new(
+            (x as f32 - d.0 as f32) * v.x as f32 / d.2 as f32,
+            (y as f32 - d.1 as f32) * v.y as f32 / d.3 as f32,
+        )
     }
     fn open(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         let e = |e: &dyn std::fmt::Display| e.to_string();
@@ -722,11 +818,13 @@ impl App {
         }
         let size = match menu::opts().window {
             (0, _) => winit::dpi::Size::from(size),
-            (w, h) => winit::dpi::PhysicalSize::new(w, h).into(),
+            (w, h) => winit::dpi::LogicalSize::new(w, h).into(),
         };
         let attrs = Window::default_attributes()
             .with_title(TITLE)
             .with_inner_size(size)
+            .with_maximized(menu::opts().max)
+            .with_fullscreen(menu::opts().full.then_some(Fullscreen::Borderless(None)))
             .with_min_inner_size(winit::dpi::LogicalSize::new(320.0, 240.0));
         #[cfg(all(unix, not(target_os = "macos")))]
         let attrs = {
@@ -759,10 +857,27 @@ impl App {
         // SAFETY: function pointers come from the context made current above.
         let gl = unsafe { glow::Context::from_loader_function_cstr(|s| d.get_proc_address(s)) };
         render::install(gl)?;
+        self.full = menu::opts().full;
         self.gfx = Some(Gfx { window, surface, ctx });
         self.sync();
         self.last = Instant::now();
         Ok(())
+    }
+    /// Remembers the window's size for the next start, in units that do not depend on the monitor's scaling.
+    fn keep_size(&mut self) {
+        let Some(g) = self.gfx.as_ref().filter(|g| !scripted() && !self.full && g.window.fullscreen().is_none()) else {
+            return;
+        };
+        if crate::verbose() {
+            eprintln!("window {:?}, scale {}", g.window.inner_size(), g.window.scale_factor());
+        }
+        let mut o = menu::opts();
+        o.max = g.window.is_maximized();
+        if !o.max {
+            let s = g.window.inner_size().to_logical::<f64>(g.window.scale_factor());
+            o.window = (s.width.round() as u32, s.height.round() as u32);
+        }
+        menu::set_opts(o);
     }
     /// Applies the vertical sync setting when it changed.
     fn sync(&mut self) {
@@ -849,6 +964,9 @@ impl App {
         if (now - self.fps.0).as_secs_f64() >= 1.0 {
             tree().fps.set((self.fps.1 as f64 / (now - self.fps.0).as_secs_f64()).round());
             self.fps = (now, 0);
+            if let Some(d) = &mut self.discord {
+                d.show(menu::opts().discord.then(whereabouts));
+            }
         }
         if let Some(s) = self.script.as_mut().filter(|_| !real()) {
             crate::set_ticks(tree().frames.get() as i64 * 16667);
@@ -892,8 +1010,13 @@ impl App {
             if MENU.with(|m| m.take()) {
                 m.toggle();
             }
-            if let Some(s) = m.draw(w, h, tree().fps.get()).resize {
+            let wish = m.draw(w, h, tree().fps.get(), &self.update);
+            if let Some(s) = wish.resize {
                 SIZE.with(|c| c.set(Some(s)));
+            }
+            if wish.restart {
+                self.restart = true;
+                el.exit();
             }
         }
         self.sync();
@@ -919,7 +1042,8 @@ impl App {
         if let Err(e) = g.surface.swap_buffers(&g.ctx) {
             err(&format!("swap: {e}"));
         }
-        let full = input::window_mode() >= 3;
+        let full = menu::opts().full;
+        input::set_window_mode(if full { 3 } else { 0 });
         if full != self.full {
             self.full = full;
             g.window.set_fullscreen(full.then_some(Fullscreen::Borderless(None)));
@@ -999,6 +1123,7 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(s) => {
                 if let (Some(g), Some(w), Some(h)) = (&self.gfx, NonZeroU32::new(s.width), NonZeroU32::new(s.height)) {
                     g.surface.resize(&g.ctx, w, h);
+                    self.keep_size();
                 }
             }
             _ if self.script.is_some() || self.loading.is_some() => {}
@@ -1053,7 +1178,12 @@ impl ApplicationHandler for App {
                 let down = event.state == ElementState::Pressed;
                 // F11 toggles fullscreen outside the game's own settings.
                 if down && !event.repeat && event.logical_key == Key::Named(NamedKey::F11) {
-                    input::set_window_mode(if input::window_mode() >= 3 { 0 } else { 3 });
+                    let mut o = menu::opts();
+                    o.full = !o.full;
+                    menu::set_opts(o);
+                    if let Some(m) = &mut self.menu {
+                        m.store();
+                    }
                     return;
                 }
                 let k = match &event.logical_key {
@@ -1072,7 +1202,8 @@ impl ApplicationHandler for App {
     }
 }
 
-pub fn run(opts: Options) -> Result<(), String> {
+/// Runs the game until it is closed. True when it should start again.
+pub fn run(opts: Options) -> Result<bool, String> {
     let el = EventLoop::new().map_err(|e| e.to_string())?;
     el.set_control_flow(ControlFlow::Wait);
     crate::files::set_user_dir(opts.user_dir);
@@ -1102,6 +1233,9 @@ pub fn run(opts: Options) -> Result<(), String> {
         error: None,
         touch: None,
         menu: None,
+        update: opts.update,
+        restart: false,
+        discord: None,
         held: false,
         due: None,
         vsync: None,
@@ -1110,6 +1244,6 @@ pub fn run(opts: Options) -> Result<(), String> {
     el.run_app(&mut a).map_err(|e| e.to_string())?;
     match a.error.take() {
         Some(e) => Err(e),
-        None => Ok(()),
+        None => Ok(a.restart),
     }
 }

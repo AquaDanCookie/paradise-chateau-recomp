@@ -46,6 +46,7 @@ pub struct Renderer {
     black: Texture,
     plain: Rc<Program>,
     standard: Rc<Program>,
+    depth: Rc<Program>,
     /// Samples the shadow map: compares, then blends the four nearest results.
     compare: glow::Sampler,
     vao2: glow::VertexArray,
@@ -186,6 +187,7 @@ impl Renderer {
             black: solid(&gl, [0, 0, 0, 255])?,
             plain: compile(&gl, shader::PLAIN)?,
             standard: compile(&gl, shader::STANDARD)?,
+            depth: Rc::new(shader::build(&gl, &shader::parse("shader_type spatial;"), shader::depth())?),
             scene: scene3d::Scene::new(&gl)?,
             blit: gl.create_vertex_array()?,
             blit_prog,
@@ -751,7 +753,7 @@ impl Renderer {
             };
             let d = (dest.0 as f32, dest.1 as f32, dest.2 as f32, dest.3 as f32);
             if let Some((tile, frame)) = border.filter(|_| dest.0 > 0 || dest.1 > 0) {
-                let k = (d.2 / 640.0).max(1.0).round();
+                let k = (d.3 / 480.0).max(1.0).round();
                 let z = 128.0 * k;
                 let (t, _) = self.texture(tile);
                 draw(
@@ -760,7 +762,8 @@ impl Renderer {
                     (0.0, 0.0, w as f32, h as f32),
                     [w as f32 / z, h as f32 / z, 0.5 - w as f32 / 2.0 / z, 0.5 - h as f32 / 2.0 / z],
                 );
-                if !smooth {
+                // The frame is drawn for the original shape.
+                if !smooth && dest.2 * 3 == dest.3 * 4 {
                     let (t, _) = self.texture(frame);
                     let i = 160.0 * d.2 / 640.0;
                     gl.enable(glow::BLEND);

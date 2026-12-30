@@ -11,7 +11,8 @@ use crate::variant::{
 };
 use crate::variant::{Variant::*, *};
 use std::cell::{Cell, OnceCell, RefCell};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 #[allow(unused_imports)]
 use std::string::String;
@@ -27,6 +28,19 @@ pub fn set_user_dir(p: PathBuf) {
 }
 pub fn user_dir() -> PathBuf {
     USER.with(|u| u.get().cloned().unwrap_or_else(|| "save".into()))
+}
+/// Writes a whole file or leaves the old one alone, so a crash or power cut cannot leave half a save.
+pub fn replace(to: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(d) = to.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut tmp = to.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, to)
 }
 pub fn real_path(p: &str) -> PathBuf {
     match p.strip_prefix("user://") {
@@ -67,9 +81,7 @@ impl Drop for FileState {
 }
 fn flush(f: &FileState) {
     let Some(p) = &*f.write.borrow() else { return };
-    // Write beside the target, then rename, so an interrupted save cannot corrupt the old one.
-    let tmp = p.with_extension("tmp");
-    if let Err(e) = std::fs::write(&tmp, &*f.data.borrow()).and_then(|_| std::fs::rename(&tmp, p)) {
+    if let Err(e) = replace(p, &f.data.borrow()) {
         err(&format!("cannot write {}: {e}", p.display()));
     }
 }
@@ -258,7 +270,7 @@ pub fn config_call(o: &Obj, m: Name, a: &[Variant]) -> Option<Variant> {
                         )
                     })
                     .collect();
-            match std::fs::write(real_path(&a[0].str()), s) {
+            match replace(&real_path(&a[0].str()), s.as_bytes()) {
                 Ok(_) => Int(0),
                 Err(_) => Int(1),
             }

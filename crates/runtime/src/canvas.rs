@@ -76,19 +76,22 @@ pub fn handler(c: Name) -> Option<&'static Handler> {
 }
 
 pub fn local(o: &Obj) -> Transform2D {
-    place(o, !o.class.control || !o.pb(N::offset_transform_visual_only))
+    place(o, !o.class.control || !o.pb(N::offset_transform_visual_only), false)
 }
-/// Transform used for drawing, which includes visual-only offsets.
+/// Transform used for drawing. It includes visual-only offsets, and controls sit on whole pixels.
 pub fn drawn(o: &Obj) -> Transform2D {
-    place(o, true)
+    place(o, true, true)
 }
-fn place(o: &Obj, offset: bool) -> Transform2D {
+fn place(o: &Obj, offset: bool, snap: bool) -> Transform2D {
     let p = &o.n().place;
     if o.class.control {
         let pos = p.pos.get();
         let mut t = Transform2D::from_rot_scale(p.rot.get(), p.scale.get(), Vector2::ZERO);
         let piv = o.p(N::pivot_offset).vec2() + o.p(N::pivot_offset_ratio).vec2() * p.size.get();
         t.origin = pos + piv - t.basis_xform(piv);
+        if snap && (p.rot.get() * 4.0).sin().abs() < 0.00001 {
+            t.origin = (t.origin + Vector2::splat(0.5)).floor();
+        }
         if offset && o.pb(N::offset_transform_enabled) {
             let s = p.size.get();
             let piv = o.p(N::offset_transform_pivot).vec2() + o.p(N::offset_transform_pivot_ratio).vec2() * s;
