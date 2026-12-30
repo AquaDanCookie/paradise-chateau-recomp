@@ -1,0 +1,24 @@
+[package]
+name = "pc-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+pc-format = { path = "../format" }
+indexmap = "2"
+fancy-regex = "0.14"
+rustc-hash = "2"
+image-webp = "0.2"
+png = "0.18"
+skrifa = "0.50"
+zeno = "0.3"
+theora_nrp = "0.3"
+nanomp3-core = "0.2"
+cpal = "0.16"
+glow = "0.16"
+winit = "0.30"
+glutin = "0.32"
+glutin-winit = "0.5"
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }

@@ -1,0 +1,9 @@
+[package]
+name = "pc-recompiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pc-format = { path = "../format" }
+sha2 = "0.10"

@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PACK_URL: https://paradisechateau.com/index.pck?v=0.3.5
+  PACK_SHA256: 727c98b6d8da7b2c487c755a34e71eba3103d695d79470e10c60d5eb733ab4b0
+
+jobs:
+  build:
+    name: Build for ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          # An older glibc lets the binary start on older distributions.
+          - platform: linux
+            os: ubuntu-22.04
+          - platform: windows
+            os: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download the game data
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o index.pck "$PACK_URL"
+          echo "$PACK_SHA256  index.pck" | sha256sum -c -
+
+      - name: Translate the game scripts to Rust
+        run: cargo run --release --locked -p pc-recompiler -- index.pck crates/game/src/generated
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          name="paradise-chateau-recomp-${GITHUB_REF_NAME//\//-}-x86_64-${PLATFORM}"
+          mkdir -p "release/${name}"
+          cp README.md LICENSE THIRD-PARTY-LICENSES.txt CHANGELOG.md "release/${name}/"
+          if [ "$PLATFORM" = windows ]; then
+            cp target/release/paradise-chateau.exe "release/${name}/"
+            cd release
+            7z a "${name}.zip" "${name}"
+          else
+            cp target/release/paradise-chateau "release/${name}/"
+            cd release
+            tar -czf "${name}.tar.gz" "${name}"
+          fi
+          rm -r "${name}"
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.platform }}
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Download builds
+        uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Read notes from the changelog
+        run: |
+          set -euo pipefail
+          awk -v head="## [${GITHUB_REF_NAME#v}]" '
+            index($0, "## [") == 1 { on = (index($0, head) == 1); next }
+            on
+          ' CHANGELOG.md > changes.md
+          if ! grep -q '[^[:space:]]' changes.md; then
+            echo "CHANGELOG.md has no notes for ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+          { echo "## What's new"; cat changes.md; } > notes.md
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --title "Paradise Chateau Recompiled ${GITHUB_REF_NAME}" \
+            --notes-file notes.md \
+            --generate-notes \
+            --verify-tag

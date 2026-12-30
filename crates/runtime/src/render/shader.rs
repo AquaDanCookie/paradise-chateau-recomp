@@ -1,0 +1,410 @@
+//! Translates the game's shader files to GLSL 3.30 and compiles them.
+use glow::HasContext;
+use rustc_hash::FxHashMap;
+
+#[derive(Clone, Debug)]
+pub enum Val {
+    F(Vec<f32>),
+    I(i32),
+}
+pub struct Uniform {
+    pub loc: glow::UniformLocation,
+    pub ty: String,
+    pub default: Val,
+}
+pub struct Sampler {
+    pub name: String,
+    pub loc: glow::UniformLocation,
+    pub linear: bool,
+    pub mips: bool,
+    pub repeat: bool,
+    pub special: u8,
+}
+/// Fixed-function state requested by a shader.
+#[derive(Clone, Copy, Debug)]
+pub struct Modes {
+    pub unshaded: bool,
+    pub cull: u8,
+    pub blend: u8,
+    pub depth_draw: u8,
+    pub depth_test: bool,
+    pub diffuse: i32,
+    pub specular: i32,
+    pub alpha: bool,
+    pub scissor: bool,
+    pub screen: bool,
+    pub stencil: Option<(bool, bool, bool, i32)>,
+    pub shadows: bool,
+}
+impl Default for Modes {
+    fn default() -> Self {
+        Self {
+            unshaded: false,
+            cull: 0,
+            blend: 0,
+            depth_draw: 0,
+            depth_test: true,
+            diffuse: 0,
+            specular: 0,
+            alpha: false,
+            scissor: false,
+            screen: false,
+            stencil: None,
+            shadows: true,
+        }
+    }
+}
+pub struct Program {
+    pub id: glow::Program,
+    pub uniforms: FxHashMap<String, Uniform>,
+    pub samplers: Vec<Sampler>,
+    pub modes: Modes,
+    locs: std::cell::RefCell<FxHashMap<&'static str, Option<glow::UniformLocation>>>,
+}
+impl Program {
+    pub fn loc(&self, gl: &glow::Context, n: &'static str) -> Option<glow::UniformLocation> {
+        // SAFETY: queries a linked program on the current context.
+        self.locs.borrow_mut().entry(n).or_insert_with(|| unsafe { gl.get_uniform_location(self.id, n) }).clone()
+    }
+}
+
+fn strip(s: &str) -> String {
+    let mut o = String::new();
+    let b: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == '/' && b.get(i + 1) == Some(&'/') {
+            while i < b.len() && b[i] != '\n' {
+                i += 1;
+            }
+        } else if b[i] == '/' && b.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+        } else {
+            o.push(b[i]);
+            i += 1;
+        }
+    }
+    o
+}
+/// Cuts `void name() { ... }` out of the source and returns its body.
+fn take(src: &mut String, n: &str) -> Option<String> {
+    let r = fancy_regex::Regex::new(&format!(r"void\s+{n}\s*\(\s*\)\s*\{{")).unwrap();
+    let m = r.find(src).ok()??;
+    let (s, b) = (m.start(), m.end());
+    let mut d = 1;
+    let e = src[b..]
+        .char_indices()
+        .find(|(_, c)| {
+            match c {
+                '{' => d += 1,
+                '}' => d -= 1,
+                _ => {}
+            }
+            d == 0
+        })?
+        .0
+        + b;
+    let body = src[b..e].to_string();
+    src.replace_range(s..=e, "");
+    Some(body)
+}
+struct Decl {
+    ty: String,
+    name: String,
+    hint: String,
+    default: Option<String>,
+    array: String,
+}
+
+pub struct Source {
+    pub kind: String,
+    body: String,
+    vertex: String,
+    fragment: String,
+    uniforms: Vec<Decl>,
+    varyings: Vec<(String, String)>,
+    pub modes: Modes,
+}
+pub fn parse(code: &str) -> Source {
+    let mut s = strip(code);
+    let re = |p: &str| fancy_regex::Regex::new(p).unwrap();
+    let mut kind = String::new();
+    let mut modes = Modes::default();
+    for st in s.split(';').map(str::trim) {
+        if let Some(k) = st.strip_prefix("shader_type") {
+            kind = k.trim().into();
+        }
+        if let Some(k) = st.strip_prefix("render_mode") {
+            for m in k.split(',').map(str::trim) {
+                match m {
+                    "unshaded" => modes.unshaded = true,
+                    "cull_disabled" => modes.cull = 2,
+                    "cull_front" => modes.cull = 1,
+                    "blend_add" => modes.blend = 1,
+                    "blend_sub" => modes.blend = 2,
+                    "blend_mul" => modes.blend = 3,
+                    "depth_draw_always" => modes.depth_draw = 1,
+                    "depth_draw_never" => modes.depth_draw = 2,
+                    "depth_test_disabled" => modes.depth_test = false,
+                    "diffuse_lambert" => modes.diffuse = 1,
+                    "diffuse_lambert_wrap" => modes.diffuse = 2,
+                    "diffuse_toon" => modes.diffuse = 3,
+                    "specular_toon" => modes.specular = 1,
+                    "specular_disabled" => modes.specular = 2,
+                    "shadows_disabled" => modes.shadows = false,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(k) = st.strip_prefix("stencil_mode") {
+            let p: Vec<&str> = k.split(',').map(str::trim).collect();
+            modes.stencil = Some((
+                p.contains(&"read"),
+                p.contains(&"write"),
+                p.contains(&"compare_not_equal"),
+                p.last().and_then(|v| v.parse().ok()).unwrap_or(0),
+            ));
+        }
+    }
+    let mut uniforms = vec![];
+    let u = re(
+        r"(?:instance\s+)?uniform\s+(?:(?:lowp|mediump|highp)\s+)?(\w+)\s+(\w+)\s*(\[[^\]]*\])?\s*(?::([^=;]*))?(?:=([^;]*))?;",
+    );
+    for c in u.captures_iter(&s).flatten() {
+        let g = |i: usize| c.get(i).map(|m| m.as_str().trim().to_string());
+        uniforms.push(Decl {
+            ty: g(1).unwrap(),
+            name: g(2).unwrap(),
+            array: g(3).unwrap_or_default(),
+            hint: g(4).unwrap_or_default(),
+            default: g(5),
+        });
+    }
+    s = u.replace_all(&s, "").into_owned();
+    let v = re(r"varying\s+((?:flat\s+|smooth\s+)?\w+)\s+(\w+)\s*;");
+    let varyings = v.captures_iter(&s).flatten().map(|c| (c[1].to_string(), c[2].to_string())).collect();
+    s = v.replace_all(&s, "").into_owned();
+    s = re(r"(?:shader_type|render_mode|stencil_mode|group_uniforms)[^;]*;").replace_all(&s, "").into_owned();
+    let vertex = take(&mut s, "vertex").unwrap_or_default();
+    let fragment = take(&mut s, if kind == "sky" { "sky" } else { "fragment" }).unwrap_or_default();
+    // Brace initializers become array constructors.
+    s = re(r"(\w+)\s+(\w+)\s*\[(\d*)\]\s*=\s*\{([^}]*)\}").replace_all(&s, "$1 $2[$3] = $1[$3]($4)").into_owned();
+    let fragment = re(r"(\w+)\s+(\w+)\s*\[(\d*)\]\s*=\s*\{([^}]*)\}")
+        .replace_all(&fragment, "$1 $2[$3] = $1[$3]($4)")
+        .into_owned();
+    modes.alpha = re(r"\bALPHA\b\s*[*+\-/]?=").is_match(&fragment).unwrap_or(false);
+    modes.scissor = fragment.contains("ALPHA_SCISSOR_THRESHOLD");
+    modes.screen = uniforms.iter().any(|u| u.hint.contains("hint_screen_texture"));
+    Source { kind, body: s, vertex, fragment, uniforms, varyings, modes }
+}
+
+const COMMON: &str = "#version 330 core\n#define PI 3.14159265358979\n#define TAU 6.28318530717959\n#define E 2.71828182845905\nuniform float TIME;\nuniform vec2 u_view_size;\n#define VIEWPORT_SIZE u_view_size\n#define SCREEN_PIXEL_SIZE (1.0 / u_view_size)\n";
+pub const LIGHTS: usize = 16;
+
+fn stage(s: &Source, vert: bool) -> String {
+    let mut o = String::new();
+    for u in &s.uniforms {
+        o += &format!(
+            "uniform {} {}{}{};\n",
+            u.ty,
+            u.name,
+            u.array,
+            u.default
+                .as_ref()
+                .filter(|_| !u.ty.starts_with("sampler") && u.array.is_empty())
+                .map_or(String::new(), |d| format!(" = {}({d})", u.ty))
+        );
+    }
+    for (t, n) in &s.varyings {
+        let (q, t) = t.split_once(' ').map_or(("", t.as_str()), |(a, b)| (a, b));
+        o += &format!("{q} {} {t} {n};\n", if vert { "out" } else { "in" });
+    }
+    o
+}
+pub fn spatial(s: &Source) -> (String, String) {
+    let pos = s.vertex.contains("POSITION")
+        && fancy_regex::Regex::new(r"\bPOSITION\b").unwrap().is_match(&s.vertex).unwrap_or(false);
+    let v = format!("{COMMON}
+layout(location=0) in vec3 a_pos; layout(location=1) in vec3 a_nrm; layout(location=2) in vec4 a_tan; layout(location=3) in vec4 a_col; layout(location=4) in vec2 a_uv; layout(location=5) in vec2 a_uv2;
+layout(location=6) in mat4 i_xf; layout(location=10) in vec4 i_col; layout(location=11) in vec4 i_data;
+uniform mat4 u_model, u_view, u_inv_view, u_proj, u_inv_proj, u_shadow; uniform bool u_inst; uniform int u_billboard; uniform vec4 u_tint; uniform float u_grow;
+out vec3 v_vertex, v_normal, v_tangent, v_binormal, v_opos, v_onrm; out vec4 v_color, v_shadow; out vec2 v_uv, v_uv2;
+vec3 VERTEX, NORMAL, TANGENT, BINORMAL; vec4 COLOR, INSTANCE_CUSTOM, POSITION; vec2 UV, UV2; mat4 MODEL_MATRIX, MODELVIEW_MATRIX; mat3 MODELVIEW_NORMAL_MATRIX;
+#define VIEW_MATRIX u_view
+#define INV_VIEW_MATRIX u_inv_view
+#define PROJECTION_MATRIX u_proj
+#define INV_PROJECTION_MATRIX u_inv_proj
+{}{}
+void gd_vertex() {{{}}}
+void main() {{
+    MODEL_MATRIX = u_inst ? u_model * i_xf : u_model;
+    if (u_billboard == 1) MODELVIEW_MATRIX = VIEW_MATRIX * mat4(vec4(normalize(INV_VIEW_MATRIX[0].xyz) * length(MODEL_MATRIX[0].xyz), 0.0), vec4(normalize(INV_VIEW_MATRIX[1].xyz) * length(MODEL_MATRIX[1].xyz), 0.0), vec4(normalize(INV_VIEW_MATRIX[2].xyz) * length(MODEL_MATRIX[2].xyz), 0.0), MODEL_MATRIX[3]);
+    else if (u_billboard == 2) {{ vec3 x = normalize(cross(vec3(0.0, 1.0, 0.0), INV_VIEW_MATRIX[2].xyz)); MODELVIEW_MATRIX = VIEW_MATRIX * mat4(vec4(x * length(MODEL_MATRIX[0].xyz), 0.0), vec4(0.0, length(MODEL_MATRIX[1].xyz), 0.0, 0.0), vec4(normalize(cross(x, vec3(0.0, 1.0, 0.0))) * length(MODEL_MATRIX[2].xyz), 0.0), MODEL_MATRIX[3]); }}
+    else MODELVIEW_MATRIX = VIEW_MATRIX * MODEL_MATRIX;
+    MODELVIEW_NORMAL_MATRIX = transpose(inverse(mat3(MODELVIEW_MATRIX)));
+    VERTEX = a_pos + a_nrm * u_grow; NORMAL = a_nrm; TANGENT = a_tan.xyz; BINORMAL = cross(a_nrm, a_tan.xyz) * a_tan.w; COLOR = a_col * u_tint; if (u_inst) COLOR *= i_col; INSTANCE_CUSTOM = i_data; UV = a_uv; UV2 = a_uv2;
+    v_opos = a_pos; v_onrm = a_nrm;
+    gd_vertex();
+    vec4 p = MODELVIEW_MATRIX * vec4(VERTEX, 1.0);
+    v_vertex = p.xyz; v_normal = MODELVIEW_NORMAL_MATRIX * NORMAL; v_tangent = MODELVIEW_NORMAL_MATRIX * TANGENT; v_binormal = MODELVIEW_NORMAL_MATRIX * BINORMAL; v_color = COLOR; v_uv = UV; v_uv2 = UV2;
+    v_shadow = u_shadow * u_inv_view * p;
+    gl_Position = {};
+}}", stage(s, true), s.body, s.vertex, if pos { "POSITION" } else { "u_proj * p" });
+    let f = format!("{COMMON}
+in vec3 v_vertex, v_normal, v_tangent, v_binormal, v_opos, v_onrm; in vec4 v_color, v_shadow; in vec2 v_uv, v_uv2; out vec4 o_color;
+uniform mat4 u_model, u_view, u_inv_view, u_proj, u_inv_proj; uniform bool u_unshaded, u_opaque, u_depth_only; uniform int u_diffuse, u_specular, u_pass, u_tonemap; uniform float u_white, u_exposure;
+uniform int u_omni_n, u_spot_n, u_dir_n; uniform vec4 u_omni_pos[{LIGHTS}], u_omni_col[{LIGHTS}], u_spot_pos[{LIGHTS}], u_spot_col[{LIGHTS}], u_spot_dir[{LIGHTS}], u_dir_dir[4], u_dir_col[4]; uniform vec2 u_omni_ext[{LIGHTS}], u_spot_ext[{LIGHTS}];
+uniform vec4 u_ambient, u_fog; uniform vec4 u_fog_depth; uniform bool u_fog_on; uniform sampler2D u_shadow_map; uniform float u_shadow_opacity;
+vec3 ALBEDO = vec3(1.0), EMISSION = vec3(0.0), NORMAL, TANGENT, BINORMAL, VERTEX, VIEW, NORMAL_MAP = vec3(0.5); vec4 COLOR; vec2 UV, UV2, SCREEN_UV; float ALPHA = 1.0, METALLIC = 0.0, ROUGHNESS = 1.0, SPECULAR = 0.5, ALPHA_SCISSOR_THRESHOLD = -1.0, NORMAL_MAP_DEPTH = 1.0, AO = 1.0; bool FRONT_FACING;
+#define FRAGCOORD gl_FragCoord
+#define MODEL_MATRIX u_model
+#define VIEW_MATRIX u_view
+#define INV_VIEW_MATRIX u_inv_view
+#define PROJECTION_MATRIX u_proj
+#define INV_PROJECTION_MATRIX u_inv_proj
+{}{}
+void gd_fragment() {{{}}}
+vec3 to_lin(vec3 c) {{ return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878); }}
+vec3 to_srgb(vec3 c) {{ return max(vec3(1.055) * pow(max(c, vec3(0.0)), vec3(0.416666667)) - vec3(0.055), vec3(0.0)); }}
+vec3 filmic(vec3 c) {{ const float A = 0.88, B = 0.6, C = 0.1, D = 0.2, F = 0.3, G = 0.01; return ((c * (A * c + C * B) + D * G) / (c * (A * c + B) + D * F)) - G / F; }}
+vec3 tone(vec3 c) {{ c = max(c, vec3(0.0)); if (u_tonemap == 2) return filmic(c) / filmic(vec3(u_white)); if (u_tonemap == 1) return c * (1.0 + c / (u_white * u_white)) / (1.0 + c); return c; }}
+float sch(float u) {{ float m = 1.0 - u, n = m * m; return n * n * m; }}
+vec3 dl = vec3(0.0), sl = vec3(0.0);
+void lit(vec3 N, vec3 L, vec3 V, vec3 col, float att, vec3 f0, float spec) {{
+    float r = ROUGHNESS, nl = min(dot(N, L), 1.0), cl = max(nl, 0.0), nv = max(dot(N, V), 1e-4); vec3 H = normalize(V + L); float nh = clamp(dot(N, H), 0.0, 1.0), lh = clamp(dot(L, H), 0.0, 1.0);
+    if (METALLIC < 1.0) {{ float d;
+        if (u_diffuse == 3) d = smoothstep(-r, max(r, 0.01), nl) / PI;
+        else if (u_diffuse == 2) d = max(0.0, (nl + r) / ((1.0 + r) * (1.0 + r))) / PI;
+        else if (u_diffuse == 0) {{ float fd = 2.0 * lh * lh * r - 0.5; d = (1.0 / PI) * (1.0 + fd * sch(nv)) * (1.0 + fd * sch(cl)) * cl; }}
+        else d = cl / PI;
+        dl += col * d * att; }}
+    if (r > 0.0) {{
+        if (u_specular == 1) {{ float m = (1.0 - r) * (1.0 - r); dl += col * smoothstep(m - r * 0.5, m + r * 0.5, dot(normalize(-reflect(L, N)), V)) * m * att * spec; }}
+        else if (u_specular == 0) {{ float a = r * r, q = nh * a, k = a / (1.0 - nh * nh + q * q); float D = k * k / PI, G = 0.5 / mix(2.0 * cl * nv, cl + nv, a); float f90 = clamp(50.0 * f0.g, 0.0, 1.0); sl += cl * D * (f0 + (f90 - f0) * sch(lh)) * G * col * att * spec; }} }}
+}}
+float falloff(float d, float inv, float k) {{ float n = d * inv; n *= n; n *= n; n = max(1.0 - n, 0.0); return n * n * pow(max(d, 0.0001), -k); }}
+void main() {{
+    VERTEX = v_vertex; VIEW = -normalize(v_vertex); FRONT_FACING = gl_FrontFacing; NORMAL = normalize(v_normal); if (!gl_FrontFacing) NORMAL = -NORMAL; TANGENT = v_tangent; BINORMAL = v_binormal; COLOR = v_color; UV = v_uv; UV2 = v_uv2; SCREEN_UV = gl_FragCoord.xy / u_view_size;
+    gd_fragment();
+    if (ALPHA_SCISSOR_THRESHOLD >= 0.0) {{ if (ALPHA < ALPHA_SCISSOR_THRESHOLD) discard; ALPHA = 1.0; }}
+    if (u_opaque) ALPHA = 1.0;
+    if (u_depth_only) {{ o_color = vec4(1.0); return; }}
+    vec3 alb = to_lin(max(ALBEDO, vec3(0.0))), c;
+    if (u_unshaded) c = alb;
+    else {{
+        vec3 N = normalize(NORMAL);
+        if (NORMAL_MAP != vec3(0.5)) {{ vec3 m; m.xy = NORMAL_MAP.xy * 2.0 - 1.0; m.z = sqrt(max(0.0, 1.0 - dot(m.xy, m.xy))); N = normalize(mix(N, normalize(TANGENT) * m.x + normalize(BINORMAL) * m.y + N * m.z, NORMAL_MAP_DEPTH)); }}
+        vec3 f0 = mix(vec3(0.16 * SPECULAR * SPECULAR), alb, METALLIC);
+        if (u_pass == 1) {{
+            vec3 q = v_shadow.xyz / v_shadow.w * 0.5 + 0.5; float s = 1.0;
+            if (q.z < 1.0 && all(greaterThan(q.xy, vec2(0.0))) && all(lessThan(q.xy, vec2(1.0)))) {{ s = 0.0; vec2 px = 1.0 / vec2(textureSize(u_shadow_map, 0)); for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) s += texture(u_shadow_map, q.xy + vec2(x, y) * px).r < q.z - 0.0006 ? 0.0 : 1.0; s /= 9.0; }}
+            lit(N, u_dir_dir[0].xyz, VIEW, u_dir_col[0].rgb, mix(1.0, s, u_shadow_opacity), f0, u_dir_col[0].a);
+            o_color = vec4(to_srgb(tone((dl * alb * (1.0 - METALLIC) + sl) * u_exposure)), ALPHA); return;
+        }}
+        for (int i = 0; i < u_dir_n; i++) lit(N, u_dir_dir[i].xyz, VIEW, u_dir_col[i].rgb, 1.0, f0, u_dir_col[i].a);
+        for (int i = 0; i < u_omni_n; i++) {{ vec3 r = u_omni_pos[i].xyz - VERTEX; float d = length(r); lit(N, r / d, VIEW, u_omni_col[i].rgb, falloff(d, u_omni_pos[i].w, u_omni_ext[i].x), f0, u_omni_col[i].a); }}
+        for (int i = 0; i < u_spot_n; i++) {{ vec3 r = u_spot_pos[i].xyz - VERTEX; float d = length(r); vec3 L = r / d; float ca = u_spot_dir[i].w, sc = max(dot(-L, u_spot_dir[i].xyz), ca), rim = max(0.0001, (1.0 - sc) / (1.0 - ca)); lit(N, L, VIEW, u_spot_col[i].rgb, falloff(d, u_spot_pos[i].w, u_spot_ext[i].x) * (1.0 - pow(rim, u_spot_ext[i].y)), f0, u_spot_col[i].a); }}
+        c = (dl * alb + u_ambient.rgb * alb * AO) * (1.0 - METALLIC) + sl + to_lin(EMISSION);
+    }}
+    if (u_fog_on) {{ float z = length(VERTEX), a = u_fog_depth.w > 0.5 ? pow(smoothstep(u_fog_depth.x, u_fog_depth.y, z), u_fog_depth.z) * u_fog.a : 1.0 - exp(min(0.0, -z * u_fog.a)); c = mix(c, u_fog.rgb, a); }}
+    o_color = vec4(to_srgb(tone(c * u_exposure)), ALPHA);
+}}", stage(s, false), s.body, s.fragment);
+    (v, f)
+}
+pub fn canvas(s: &Source) -> (String, String) {
+    let v = format!("{COMMON}layout(location=0) in vec2 a_pos; layout(location=1) in vec2 a_uv; layout(location=2) in vec4 a_col; out vec2 v_uv; out vec4 v_col;\nvec2 VERTEX, UV; vec4 COLOR;\n{}{}\nvoid gd_vertex() {{{}}}\nvoid main() {{ VERTEX = a_pos; UV = a_uv; COLOR = a_col; gd_vertex(); v_uv = UV; v_col = COLOR; gl_Position = vec4(VERTEX / u_view_size * 2.0 - 1.0, 0.0, 1.0); }}", stage(s, true), s.body, s.vertex);
+    let f = format!("{COMMON}in vec2 v_uv; in vec4 v_col; out vec4 o_color; uniform sampler2D u_tex; uniform sampler2D u_mask; uniform int u_masked;\nvec2 UV, SCREEN_UV; vec4 COLOR;\n#define TEXTURE u_tex\n#define FRAGCOORD gl_FragCoord\n#define TEXTURE_PIXEL_SIZE (1.0 / vec2(textureSize(u_tex, 0)))\n{}{}\nvoid gd_fragment() {{{}}}\nvoid main() {{ UV = v_uv; SCREEN_UV = gl_FragCoord.xy / u_view_size; COLOR = v_col * texture(u_tex, v_uv); gd_fragment(); if (u_masked == 1) COLOR.a *= texture(u_mask, SCREEN_UV).a; o_color = COLOR; }}", stage(s, false), s.body, s.fragment);
+    (v, f)
+}
+pub fn sky(s: &Source) -> (String, String) {
+    let v = format!("{COMMON}out vec2 v_ndc; void main() {{ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); v_ndc = p * 2.0 - 1.0; gl_Position = vec4(v_ndc, 1.0, 1.0); }}");
+    let f = format!("{COMMON}in vec2 v_ndc; out vec4 o_color; uniform mat4 u_inv_view, u_inv_proj; uniform int u_tonemap; uniform float u_white, u_exposure, u_energy;\nvec3 COLOR = vec3(0.0), EYEDIR; vec2 SKY_COORDS; const bool AT_CUBEMAP_PASS = false;\n{}{}\nvoid gd_fragment() {{{}}}
+vec3 to_lin(vec3 c) {{ return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878); }}
+vec3 to_srgb(vec3 c) {{ return max(vec3(1.055) * pow(max(c, vec3(0.0)), vec3(0.416666667)) - vec3(0.055), vec3(0.0)); }}
+vec3 filmic(vec3 c) {{ const float A = 0.88, B = 0.6, C = 0.1, D = 0.2, F = 0.3, G = 0.01; return ((c * (A * c + C * B) + D * G) / (c * (A * c + B) + D * F)) - G / F; }}
+void main() {{ vec4 p = u_inv_proj * vec4(v_ndc, 1.0, 1.0); EYEDIR = normalize(mat3(u_inv_view) * (p.xyz / p.w)); SKY_COORDS = vec2(atan(EYEDIR.x, -EYEDIR.z), acos(clamp(EYEDIR.y, -1.0, 1.0))); if (SKY_COORDS.x < 0.0) SKY_COORDS.x += TAU; SKY_COORDS /= vec2(TAU, PI); gd_fragment(); vec3 c = to_lin(COLOR * u_energy) * u_exposure; if (u_tonemap == 2) c = filmic(max(c, vec3(0.0))) / filmic(vec3(u_white)); o_color = vec4(to_srgb(c), 1.0); }}", stage(s, false), s.body, s.fragment);
+    (v, f)
+}
+
+/// Compiles and links, then records every material uniform with its default.
+pub fn build(gl: &glow::Context, s: &Source, src: (String, String)) -> Result<Program, String> {
+    // SAFETY: plain object creation on the current context; handles are not used after deletion.
+    unsafe {
+        let id = gl.create_program()?;
+        for (kind, text) in [(glow::VERTEX_SHADER, &src.0), (glow::FRAGMENT_SHADER, &src.1)] {
+            let h = gl.create_shader(kind)?;
+            gl.shader_source(h, text);
+            gl.compile_shader(h);
+            if !gl.get_shader_compile_status(h) {
+                return Err(gl.get_shader_info_log(h));
+            }
+            gl.attach_shader(id, h);
+            gl.delete_shader(h);
+        }
+        gl.link_program(id);
+        if !gl.get_program_link_status(id) {
+            return Err(gl.get_program_info_log(id));
+        }
+        let (mut uniforms, mut samplers) = (FxHashMap::default(), vec![]);
+        for u in &s.uniforms {
+            let Some(loc) = gl.get_uniform_location(id, &u.name) else { continue };
+            if u.ty.starts_with("sampler") {
+                let h = |k: &str| u.hint.contains(k);
+                samplers.push(Sampler {
+                    name: u.name.clone(),
+                    loc,
+                    linear: !h("filter_nearest"),
+                    mips: h("mipmap") || !h("filter_"),
+                    repeat: !h("repeat_disable"),
+                    special: if h("hint_screen_texture") {
+                        1
+                    } else if h("hint_depth_texture") {
+                        2
+                    } else {
+                        0
+                    },
+                });
+                continue;
+            }
+            let n = match u.ty.as_str() {
+                "vec2" => 2,
+                "vec3" => 3,
+                "vec4" => 4,
+                _ => 1,
+            };
+            let default = if matches!(u.ty.as_str(), "int" | "bool" | "uint") {
+                let mut v = [0];
+                gl.get_uniform_i32(id, &loc, &mut v);
+                Val::I(v[0])
+            } else {
+                let mut v = [0f32; 16];
+                gl.get_uniform_f32(id, &loc, &mut v);
+                Val::F(v[..n].to_vec())
+            };
+            uniforms.insert(u.name.clone(), Uniform { loc, ty: u.ty.clone(), default });
+        }
+        Ok(Program { id, uniforms, samplers, modes: s.modes, locs: Default::default() })
+    }
+}
+
+/// The built-in material, written against the same interface as the game's own shaders.
+pub const STANDARD: &str = "shader_type spatial;
+uniform vec4 m_albedo; uniform sampler2D t_albedo; uniform sampler2D t_metal; uniform sampler2D t_rough; uniform sampler2D t_emit; uniform sampler2D t_normal;
+uniform bool m_vcol; uniform float m_metal; uniform float m_rough; uniform float m_spec; uniform vec4 m_metal_ch; uniform vec4 m_rough_ch; uniform vec3 m_emit; uniform float m_emit_energy; uniform bool m_emit_on; uniform bool m_emit_mul; uniform bool m_normal_on; uniform float m_normal_scale;
+uniform vec3 m_uv_scale; uniform vec3 m_uv_offset; uniform bool m_tri; uniform bool m_tri_world; uniform float m_tri_sharp; uniform float m_scissor;
+vec4 tri(sampler2D t, vec3 p, vec3 w) { return texture(t, p.xy) * w.z + texture(t, p.xz) * w.y + texture(t, p.zy * vec2(-1.0, 1.0)) * w.x; }
+void fragment() {
+    vec2 uv = UV * m_uv_scale.xy + m_uv_offset.xy; vec3 p = vec3(0.0), w = vec3(0.0);
+    if (m_tri) { vec3 n = m_tri_world ? normalize(mat3(MODEL_MATRIX) * v_onrm) : normalize(v_onrm); w = pow(abs(n), vec3(m_tri_sharp)); w /= dot(w, vec3(1.0)); p = ((m_tri_world ? (MODEL_MATRIX * vec4(v_opos, 1.0)).xyz : v_opos) * m_uv_scale + m_uv_offset) * vec3(1.0, -1.0, 1.0); }
+    vec4 t = m_tri ? tri(t_albedo, p, w) : texture(t_albedo, uv);
+    if (m_vcol) t *= COLOR;
+    ALBEDO = m_albedo.rgb * t.rgb; ALPHA = m_albedo.a * t.a; ALPHA_SCISSOR_THRESHOLD = m_scissor;
+    METALLIC = m_metal * dot(m_tri ? tri(t_metal, p, w) : texture(t_metal, uv), m_metal_ch); ROUGHNESS = m_rough * dot(m_tri ? tri(t_rough, p, w) : texture(t_rough, uv), m_rough_ch); SPECULAR = m_spec;
+    if (m_emit_on) { vec3 e = texture(t_emit, uv).rgb; EMISSION = (m_emit_mul ? m_emit * e : m_emit + e) * m_emit_energy; }
+    if (m_normal_on) { NORMAL_MAP = vec3(texture(t_normal, uv).xy, 1.0); NORMAL_MAP_DEPTH = m_normal_scale; }
+}";
+pub const PLAIN: &str = "shader_type canvas_item;\nvoid fragment() {}";

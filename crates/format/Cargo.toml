@@ -1,0 +1,8 @@
+[package]
+name = "pc-format"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ruzstd = "0.8"

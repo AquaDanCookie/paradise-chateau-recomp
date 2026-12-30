@@ -1,0 +1,183 @@
+Label/colors/font_color Color(1, 1, 1, 1)
+Label/colors/font_shadow_color Color(0, 0, 0, 0)
+Label/colors/font_outline_color Color(0, 0, 0, 1)
+Label/constants/shadow_offset_x 1
+Label/constants/shadow_offset_y 1
+Label/constants/outline_size 0
+Label/constants/shadow_outline_size 1
+Label/constants/line_spacing 3
+Label/styles/normal @StyleBoxEmpty
+Label/styles/focus @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.75)|draw_center=false|border_width_left=2|border_width_top=2|border_width_right=2|border_width_bottom=2|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5|expand_margin_left=2.0|expand_margin_top=2.0|expand_margin_right=2.0|expand_margin_bottom=2.0
+Button/colors/font_color Color(0.875, 0.875, 0.875, 1)
+Button/colors/font_pressed_color Color(1, 1, 1, 1)
+Button/colors/font_hover_color Color(0.95, 0.95, 0.95, 1)
+Button/colors/font_focus_color Color(0.95, 0.95, 0.95, 1)
+Button/colors/font_hover_pressed_color Color(1, 1, 1, 1)
+Button/colors/font_disabled_color Color(0.875, 0.875, 0.875, 0.5)
+Button/colors/font_outline_color Color(0, 0, 0, 1)
+Button/colors/icon_normal_color Color(1, 1, 1, 1)
+Button/colors/icon_pressed_color Color(1, 1, 1, 1)
+Button/colors/icon_hover_color Color(1, 1, 1, 1)
+Button/colors/icon_hover_pressed_color Color(1, 1, 1, 1)
+Button/colors/icon_focus_color Color(1, 1, 1, 1)
+Button/colors/icon_disabled_color Color(1, 1, 1, 0.4)
+Button/constants/outline_size 0
+Button/constants/h_separation 4
+Button/constants/icon_max_width 0
+Button/constants/align_to_largest_stylebox 0
+Button/styles/normal @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(0.1, 0.1, 0.1, 0.6)|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5
+Button/styles/hover @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(0.225, 0.225, 0.225, 0.6)|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5
+Button/styles/pressed @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(0, 0, 0, 0.6)|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5
+Button/styles/disabled @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(0.1, 0.1, 0.1, 0.3)|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5
+Button/styles/focus @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.75)|draw_center=false|border_width_left=2|border_width_top=2|border_width_right=2|border_width_bottom=2|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5|expand_margin_left=2.0|expand_margin_top=2.0|expand_margin_right=2.0|expand_margin_bottom=2.0
+Panel/styles/panel @StyleBoxFlat|content_margin_left=0.0|content_margin_top=0.0|content_margin_right=0.0|content_margin_bottom=0.0|bg_color=Color(0.1, 0.1, 0.1, 0.6)|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5
+PanelContainer/styles/panel @StyleBoxFlat|content_margin_left=0.0|content_margin_top=0.0|content_margin_right=0.0|content_margin_bottom=0.0|bg_color=Color(0.1, 0.1, 0.1, 0.6)|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5
+RichTextLabel/colors/default_color Color(1, 1, 1, 1)
+RichTextLabel/colors/font_selected_color Color(0, 0, 0, 0)
+RichTextLabel/colors/selection_color Color(0.1, 0.1, 1, 0.8)
+RichTextLabel/colors/font_shadow_color Color(0, 0, 0, 0)
+RichTextLabel/colors/font_outline_color Color(0, 0, 0, 1)
+RichTextLabel/colors/table_odd_row_bg Color(0, 0, 0, 0)
+RichTextLabel/colors/table_even_row_bg Color(0, 0, 0, 0)
+RichTextLabel/colors/table_border Color(0, 0, 0, 0)
+RichTextLabel/constants/shadow_offset_x 1
+RichTextLabel/constants/shadow_offset_y 1
+RichTextLabel/constants/shadow_outline_size 1
+RichTextLabel/constants/line_separation 0
+RichTextLabel/constants/paragraph_separation 0
+RichTextLabel/constants/table_h_separation 3
+RichTextLabel/constants/table_v_separation 3
+RichTextLabel/constants/outline_size 0
+RichTextLabel/constants/text_highlight_h_padding 3
+RichTextLabel/constants/text_highlight_v_padding 3
+RichTextLabel/constants/underline_alpha 50
+RichTextLabel/constants/strikethrough_alpha 50
+RichTextLabel/styles/focus @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.75)|draw_center=false|border_width_left=2|border_width_top=2|border_width_right=2|border_width_bottom=2|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5|expand_margin_left=2.0|expand_margin_top=2.0|expand_margin_right=2.0|expand_margin_bottom=2.0
+RichTextLabel/styles/normal @StyleBoxEmpty|content_margin_left=0.0|content_margin_top=0.0|content_margin_right=0.0|content_margin_bottom=0.0
+ProgressBar/colors/font_color Color(0.95, 0.95, 0.95, 1)
+ProgressBar/colors/font_outline_color Color(0, 0, 0, 1)
+ProgressBar/constants/outline_size 0
+ProgressBar/styles/background @StyleBoxFlat|content_margin_left=2.0|content_margin_top=2.0|content_margin_right=2.0|content_margin_bottom=2.0|bg_color=Color(0.1, 0.1, 0.1, 0.3)|corner_radius_top_left=6|corner_radius_top_right=6|corner_radius_bottom_right=6|corner_radius_bottom_left=6|corner_detail=6
+ProgressBar/styles/fill @StyleBoxFlat|content_margin_left=2.0|content_margin_top=2.0|content_margin_right=2.0|content_margin_bottom=2.0|bg_color=Color(1, 1, 1, 0.4)|corner_radius_top_left=6|corner_radius_top_right=6|corner_radius_bottom_right=6|corner_radius_bottom_left=6|corner_detail=6
+TabContainer/colors/font_selected_color Color(0.95, 0.95, 0.95, 1)
+TabContainer/colors/font_hovered_color Color(0.95, 0.95, 0.95, 1)
+TabContainer/colors/font_unselected_color Color(0.7, 0.7, 0.7, 1)
+TabContainer/colors/font_disabled_color Color(0.875, 0.875, 0.875, 0.5)
+TabContainer/colors/font_outline_color Color(0, 0, 0, 1)
+TabContainer/colors/drop_mark_color Color(1, 1, 1, 1)
+TabContainer/colors/icon_selected_color Color(1, 1, 1, 1)
+TabContainer/colors/icon_hovered_color Color(1, 1, 1, 1)
+TabContainer/colors/icon_unselected_color Color(1, 1, 1, 1)
+TabContainer/colors/icon_disabled_color Color(1, 1, 1, 1)
+TabContainer/constants/side_margin 8
+TabContainer/constants/icon_separation 4
+TabContainer/constants/icon_max_width 0
+TabContainer/constants/outline_size 0
+TabContainer/styles/tab_selected @StyleBoxFlat|content_margin_left=10.0|content_margin_top=4.0|content_margin_right=10.0|content_margin_bottom=4.0|bg_color=Color(0.1, 0.1, 0.1, 0.6)|border_width_top=2|border_color=Color(1, 1, 1, 0.75)|corner_detail=1
+TabContainer/styles/tab_hovered @StyleBoxFlat|content_margin_left=10.0|content_margin_top=4.0|content_margin_right=10.0|content_margin_bottom=4.0|bg_color=Color(0.1, 0.1, 0.1, 0.3)|border_width_left=1|border_width_right=1|border_color=Color(0.175, 0.175, 0.175, 1)|corner_detail=1
+TabContainer/styles/tab_unselected @StyleBoxFlat|content_margin_left=10.0|content_margin_top=4.0|content_margin_right=10.0|content_margin_bottom=4.0|bg_color=Color(0, 0, 0, 0.6)|border_width_left=1|border_width_right=1|border_color=Color(0.175, 0.175, 0.175, 1)|corner_detail=1
+TabContainer/styles/tab_disabled @StyleBoxFlat|content_margin_left=10.0|content_margin_top=4.0|content_margin_right=10.0|content_margin_bottom=4.0|bg_color=Color(0.1, 0.1, 0.1, 0.3)|border_width_left=1|border_width_right=1|border_color=Color(0.175, 0.175, 0.175, 1)|corner_detail=1
+TabContainer/styles/tab_focus @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.75)|draw_center=false|border_width_left=2|border_width_top=2|border_width_right=2|border_width_bottom=2|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5|expand_margin_left=2.0|expand_margin_top=2.0|expand_margin_right=2.0|expand_margin_bottom=2.0
+TabContainer/styles/panel @StyleBoxFlat|content_margin_left=0.0|content_margin_top=0.0|content_margin_right=0.0|content_margin_bottom=0.0|bg_color=Color(0.1, 0.1, 0.1, 0.6)|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5
+TabContainer/styles/tabbar_background @StyleBoxEmpty|content_margin_left=0.0|content_margin_top=0.0|content_margin_right=0.0|content_margin_bottom=0.0
+LineEdit/colors/font_color Color(0.875, 0.875, 0.875, 1)
+LineEdit/colors/font_selected_color Color(1, 1, 1, 1)
+LineEdit/colors/font_uneditable_color Color(0.875, 0.875, 0.875, 0.5)
+LineEdit/colors/font_placeholder_color Color(0.875, 0.875, 0.875, 0.6)
+LineEdit/colors/font_outline_color Color(0, 0, 0, 1)
+LineEdit/colors/caret_color Color(0.95, 0.95, 0.95, 1)
+LineEdit/colors/selection_color Color(0.5, 0.5, 0.5, 1)
+LineEdit/colors/clear_button_color Color(0.875, 0.875, 0.875, 1)
+LineEdit/colors/clear_button_color_pressed Color(1, 1, 1, 1)
+LineEdit/constants/minimum_character_width 4
+LineEdit/constants/outline_size 0
+LineEdit/constants/caret_width 1
+LineEdit/styles/normal @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(0.1, 0.1, 0.1, 0.6)|border_width_bottom=2|border_color=Color(0, 0, 0, 0.6)|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5
+LineEdit/styles/focus @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.75)|draw_center=false|border_width_left=2|border_width_top=2|border_width_right=2|border_width_bottom=2|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5|expand_margin_left=2.0|expand_margin_top=2.0|expand_margin_right=2.0|expand_margin_bottom=2.0
+LineEdit/styles/read_only @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(0.1, 0.1, 0.1, 0.3)|border_width_bottom=2|border_color=Color(0, 0, 0, 0.3)|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5
+ItemList/colors/font_color Color(0.65, 0.65, 0.65, 1)
+ItemList/colors/font_hovered_color Color(0.95, 0.95, 0.95, 1)
+ItemList/colors/font_hovered_selected_color Color(1, 1, 1, 1)
+ItemList/colors/font_selected_color Color(1, 1, 1, 1)
+ItemList/colors/font_outline_color Color(0, 0, 0, 1)
+ItemList/colors/guide_color Color(0.7, 0.7, 0.7, 0.25)
+ItemList/colors/scroll_hint_color Color(0, 0, 0, 1)
+ItemList/constants/h_separation 4
+ItemList/constants/v_separation 4
+ItemList/constants/icon_margin 4
+ItemList/constants/line_separation 2
+ItemList/constants/outline_size 0
+ItemList/styles/panel @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(0.1, 0.1, 0.1, 0.6)|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5
+ItemList/styles/focus @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.75)|draw_center=false|border_width_left=2|border_width_top=2|border_width_right=2|border_width_bottom=2|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5|expand_margin_left=2.0|expand_margin_top=2.0|expand_margin_right=2.0|expand_margin_bottom=2.0
+ItemList/styles/hovered @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.07)|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5
+ItemList/styles/hovered_selected @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.4)|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5
+ItemList/styles/hovered_selected_focus @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.4)|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5
+ItemList/styles/selected @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.3)|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5
+ItemList/styles/selected_focus @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.3)|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5
+ItemList/styles/cursor @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.75)|draw_center=false|border_width_left=2|border_width_top=2|border_width_right=2|border_width_bottom=2|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5|expand_margin_left=2.0|expand_margin_top=2.0|expand_margin_right=2.0|expand_margin_bottom=2.0
+ItemList/styles/cursor_unfocused @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.75)|draw_center=false|border_width_left=2|border_width_top=2|border_width_right=2|border_width_bottom=2|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5|expand_margin_left=2.0|expand_margin_top=2.0|expand_margin_right=2.0|expand_margin_bottom=2.0
+BoxContainer/constants/separation 4
+HBoxContainer/constants/separation 4
+VBoxContainer/constants/separation 4
+GridContainer/constants/h_separation 4
+GridContainer/constants/v_separation 4
+MarginContainer/constants/margin_left 0
+MarginContainer/constants/margin_top 0
+MarginContainer/constants/margin_right 0
+MarginContainer/constants/margin_bottom 0
+ScrollContainer/colors/scroll_hint_vertical_color Color(0, 0, 0, 1)
+ScrollContainer/colors/scroll_hint_horizontal_color Color(0, 0, 0, 1)
+ScrollContainer/styles/panel @StyleBoxEmpty
+ScrollContainer/styles/focus @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.75)|draw_center=false|border_width_left=2|border_width_top=2|border_width_right=2|border_width_bottom=2|border_color=Color(1, 1, 1, 0.75)|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5|expand_margin_left=4.0|expand_margin_top=4.0|expand_margin_right=4.0|expand_margin_bottom=4.0
+CheckBox/colors/font_color Color(0.875, 0.875, 0.875, 1)
+CheckBox/colors/font_pressed_color Color(1, 1, 1, 1)
+CheckBox/colors/font_hover_color Color(0.95, 0.95, 0.95, 1)
+CheckBox/colors/font_hover_pressed_color Color(1, 1, 1, 1)
+CheckBox/colors/font_focus_color Color(0.95, 0.95, 0.95, 1)
+CheckBox/colors/font_disabled_color Color(0.875, 0.875, 0.875, 0.5)
+CheckBox/colors/font_outline_color Color(0, 0, 0, 1)
+CheckBox/colors/checkbox_checked_color Color(1, 1, 1, 1)
+CheckBox/colors/checkbox_unchecked_color Color(1, 1, 1, 1)
+CheckBox/constants/h_separation 4
+CheckBox/constants/check_v_offset 0
+CheckBox/constants/outline_size 0
+CheckBox/styles/normal @StyleBoxEmpty|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0
+CheckBox/styles/pressed @StyleBoxEmpty|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0
+CheckBox/styles/disabled @StyleBoxEmpty|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0
+CheckBox/styles/hover @StyleBoxEmpty|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0
+CheckBox/styles/hover_pressed @StyleBoxEmpty|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0
+CheckBox/styles/focus @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.75)|draw_center=false|border_width_left=2|border_width_top=2|border_width_right=2|border_width_bottom=2|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5|expand_margin_left=2.0|expand_margin_top=2.0|expand_margin_right=2.0|expand_margin_bottom=2.0
+CheckButton/colors/font_color Color(0.875, 0.875, 0.875, 1)
+CheckButton/colors/font_pressed_color Color(1, 1, 1, 1)
+CheckButton/colors/font_hover_color Color(0.95, 0.95, 0.95, 1)
+CheckButton/colors/font_hover_pressed_color Color(1, 1, 1, 1)
+CheckButton/colors/font_focus_color Color(0.95, 0.95, 0.95, 1)
+CheckButton/colors/font_disabled_color Color(0.875, 0.875, 0.875, 0.5)
+CheckButton/colors/font_outline_color Color(0, 0, 0, 1)
+CheckButton/colors/button_checked_color Color(1, 1, 1, 1)
+CheckButton/colors/button_unchecked_color Color(1, 1, 1, 1)
+CheckButton/constants/h_separation 4
+CheckButton/constants/check_v_offset 0
+CheckButton/constants/outline_size 0
+CheckButton/styles/normal @StyleBoxEmpty|content_margin_left=6.0|content_margin_top=4.0|content_margin_right=6.0|content_margin_bottom=4.0
+CheckButton/styles/pressed @StyleBoxEmpty|content_margin_left=6.0|content_margin_top=4.0|content_margin_right=6.0|content_margin_bottom=4.0
+CheckButton/styles/disabled @StyleBoxEmpty|content_margin_left=6.0|content_margin_top=4.0|content_margin_right=6.0|content_margin_bottom=4.0
+CheckButton/styles/hover @StyleBoxEmpty|content_margin_left=6.0|content_margin_top=4.0|content_margin_right=6.0|content_margin_bottom=4.0
+CheckButton/styles/hover_pressed @StyleBoxEmpty|content_margin_left=6.0|content_margin_top=4.0|content_margin_right=6.0|content_margin_bottom=4.0
+CheckButton/styles/focus @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.75)|draw_center=false|border_width_left=2|border_width_top=2|border_width_right=2|border_width_bottom=2|corner_radius_top_left=3|corner_radius_top_right=3|corner_radius_bottom_right=3|corner_radius_bottom_left=3|corner_detail=5|expand_margin_left=2.0|expand_margin_top=2.0|expand_margin_right=2.0|expand_margin_bottom=2.0
+HSlider/constants/center_grabber 0
+HSlider/constants/grabber_offset 0
+HSlider/constants/tick_offset 0
+HSlider/styles/slider @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(0.1, 0.1, 0.1, 0.6)|corner_radius_top_left=4|corner_radius_top_right=4|corner_radius_bottom_right=4|corner_radius_bottom_left=4|corner_detail=6
+HSlider/styles/grabber_area @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.4)|corner_radius_top_left=4|corner_radius_top_right=4|corner_radius_bottom_right=4|corner_radius_bottom_left=4|corner_detail=6
+HSlider/styles/grabber_area_highlight @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.75)|corner_radius_top_left=4|corner_radius_top_right=4|corner_radius_bottom_right=4|corner_radius_bottom_left=4|corner_detail=6
+VSlider/constants/center_grabber 0
+VSlider/constants/grabber_offset 0
+VSlider/constants/tick_offset 0
+VSlider/styles/slider @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(0.1, 0.1, 0.1, 0.6)|corner_radius_top_left=4|corner_radius_top_right=4|corner_radius_bottom_right=4|corner_radius_bottom_left=4|corner_detail=6
+VSlider/styles/grabber_area @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.4)|corner_radius_top_left=4|corner_radius_top_right=4|corner_radius_bottom_right=4|corner_radius_bottom_left=4|corner_detail=6
+VSlider/styles/grabber_area_highlight @StyleBoxFlat|content_margin_left=4.0|content_margin_top=4.0|content_margin_right=4.0|content_margin_bottom=4.0|bg_color=Color(1, 1, 1, 0.75)|corner_radius_top_left=4|corner_radius_top_right=4|corner_radius_bottom_right=4|corner_radius_bottom_left=4|corner_detail=6
+HSeparator/constants/separation 4
+HSeparator/styles/separator @StyleBoxLine|content_margin_left=4.0|content_margin_top=0.0|content_margin_right=4.0|content_margin_bottom=0.0|color=Color(0.5, 0.5, 0.5, 1)
+VSeparator/constants/separation 4
+VSeparator/styles/separator @StyleBoxLine|content_margin_left=0.0|content_margin_top=4.0|content_margin_right=0.0|content_margin_bottom=4.0|color=Color(0.5, 0.5, 0.5, 1)|vertical=true

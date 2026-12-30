@@ -1,0 +1,122 @@
+//! Finds the game data, downloading it from the official website on the first start.
+use pc_runtime::app::Files;
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const SITE: &str = "https://paradisechateau.com/";
+/// Artwork the website draws around the game. The game runs without it.
+const EXTRAS: [&str; 2] = ["border-tile.png", "border-frame.png"];
+
+/// The user's data folder for this game, holding saves and downloaded files.
+pub fn home() -> PathBuf {
+    let var = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(windows) {
+        return var("APPDATA").unwrap_or_else(|| ".".into()).join("Paradise Chateau");
+    }
+    var("XDG_DATA_HOME")
+        .or_else(|| var("HOME").map(|h| h.join(".local/share")))
+        .unwrap_or_else(|| ".".into())
+        .join("paradise-chateau")
+}
+
+/// Folders searched for the data: beside the program first, so an unpacked copy is portable.
+fn places(home: &Path) -> Vec<PathBuf> {
+    let mut v = vec![];
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf())) {
+        v.push(d.join("data"));
+        v.push(d);
+    }
+    v.push(home.join("data"));
+    v
+}
+fn matches(data: &[u8]) -> bool {
+    data.len() as u64 == crate::generated::PACK_SIZE && hex(&Sha256::digest(data)) == crate::generated::PACK_SHA256
+}
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn fetch(name: &str, size: u64, progress: Option<&AtomicU32>) -> Result<Vec<u8>, String> {
+    let url = format!("{SITE}{name}");
+    let r = ureq::get(&url)
+        .header("User-Agent", "paradise-chateau-recomp")
+        .call()
+        .map_err(|e| format!("Could not download {url}\n{e}"))?;
+    let mut r = r.into_body().into_reader();
+    let mut out = Vec::with_capacity(size as usize);
+    let mut buf = vec![0; 1 << 16];
+    loop {
+        let n = r.read(&mut buf).map_err(|e| format!("The download of {url} stopped\n{e}"))?;
+        if n == 0 {
+            return Ok(out);
+        }
+        out.extend_from_slice(&buf[..n]);
+        if out.len() as u64 > size {
+            return Err(changed());
+        }
+        if let Some(p) = progress {
+            p.store((out.len() as u64 * 1000 / size.max(1)).clamp(1, 1000) as u32, Ordering::Relaxed);
+        }
+    }
+}
+fn changed() -> String {
+    "The game data on the website does not match this build. The website has probably been updated since. Look for a newer release of this program.".into()
+}
+
+/// Writes through a temporary file, so an interrupted start never leaves half a file behind.
+fn store(path: &Path, data: &[u8]) -> Result<(), String> {
+    let e = |e: std::io::Error| format!("Could not write {}\n{e}", path.display());
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(e)?;
+    let part = path.with_extension("part");
+    std::fs::File::create(&part)
+        .and_then(|mut f| {
+            f.write_all(data)?;
+            f.sync_all()
+        })
+        .map_err(e)?;
+    std::fs::rename(&part, path).map_err(e)
+}
+
+pub fn load(home: &Path, progress: &AtomicU32) -> Result<Files, String> {
+    let dirs = places(home);
+    let find = |n: &str| dirs.iter().find_map(|d| std::fs::read(d.join(n)).ok());
+    let mut pack = None;
+    for d in &dirs {
+        let Ok(b) = std::fs::read(d.join("index.pck")) else { continue };
+        if matches(&b) {
+            pack = Some(b);
+            break;
+        }
+        eprintln!("{}: not the game data this build was made from, skipped", d.join("index.pck").display());
+    }
+    let own = dirs.last().unwrap();
+    let pack = match pack {
+        Some(p) => p,
+        None => {
+            let b = fetch(
+                &format!("index.pck?v={}", crate::generated::PACK_VERSION),
+                crate::generated::PACK_SIZE,
+                Some(progress),
+            )?;
+            if !matches(&b) {
+                return Err(changed());
+            }
+            store(&own.join("index.pck"), &b)?;
+            for n in EXTRAS {
+                if find(n).is_none() {
+                    if let Ok(b) = fetch(n, 1 << 24, None) {
+                        let _ = store(&own.join(n), &b);
+                    }
+                }
+            }
+            b
+        }
+    };
+    Ok(Files {
+        pack: pc_format::Pack::parse(pack)?,
+        border: find(EXTRAS[0]).zip(find(EXTRAS[1])),
+        icon: Some(include_bytes!("../../../assets/icon.png").to_vec()),
+    })
+}

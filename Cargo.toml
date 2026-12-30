@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = ["crates/format", "crates/recompiler", "crates/runtime", "crates/game"]
+default-members = ["crates/game"]
+exclude = ["vendor"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.90"
+
+# Vendored unmodified apart from a lower rust-version, which upstream sets higher than it needs.
+[patch.crates-io]
+ogg_nrp = { path = "vendor/ogg_nrp" }
+theora_nrp = { path = "vendor/theora_nrp" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+panic = "unwind"
+strip = true
