@@ -408,6 +408,7 @@ impl Renderer {
                 }
             }
         }
+        let mut bound = vec![];
         for s in &p.samplers {
             let (t, mips) = match s.special {
                 1 => (self.copy.borrow().map_or(self.black, |c| c.0), false),
@@ -417,8 +418,13 @@ impl Renderer {
                     .and_then(|v| v.obj().cloned())
                     .map_or((self.white, false), |t| self.texture(&t)),
             };
-            self.bind(unit, t, self.sampler(s.linear, s.mips && mips, s.repeat));
-            gl.uniform_1_i32(Some(&s.loc), unit as i32);
+            bound.push((t, self.sampler(s.linear, s.mips && mips, s.repeat)));
+        }
+        for (s, (t, _)) in p.samplers.iter().zip(&bound) {
+            // The engine keeps filtering on the texture, so the last sampler of a shared texture decides.
+            let last = bound.iter().rev().find(|b| b.0 == *t).unwrap().1;
+            self.bind(unit, *t, last);
+            gl.uniform_1_i32(s.loc.as_ref(), unit as i32);
             unit += 1;
         }
     }

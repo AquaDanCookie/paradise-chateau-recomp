@@ -8,7 +8,8 @@
   The browser game <a href="https://paradisechateau.com/">Paradise Chateau</a>
   as a native Rust program for Linux and Windows. The game's scripts are
   translated to Rust and compiled, and a small runtime written for this port
-  takes the place of the Godot engine. After the first start it runs offline.
+  takes the place of the Godot engine. The first start downloads the game's art
+  and music, and from then on it runs offline.
 </p>
 
 <p align="center">
@@ -69,6 +70,10 @@ project. On the first start the program downloads them (85 MB) from
 paradisechateau.com, checks them against a known SHA-256, and keeps them for
 later starts, which need no connection.
 
+If the website has moved on to another version, the program looks for the
+original file in the Wayback Machine and accepts it only if the SHA-256 matches.
+`PC_DATA_URL` can name another place to download it from, under the same check.
+
 To set up a computer without internet access, download
 [index.pck](https://paradisechateau.com/index.pck) elsewhere and put it in a
 folder named `data` next to the program. `border-tile.png` and
@@ -107,17 +112,15 @@ The program is then at `target/release/paradise-chateau`.
 
 The runtime was checked against the original game running in Godot 4.7.1, by
 driving both with the same input and comparing screenshots, positions and text
-in all 23 rooms.
+in all 23 rooms. The lighting was then checked against the website itself.
 
 ## Known limitations
 
-- A build works with one version of the game. If the website publishes a new
-  one, this project needs a new release. Copies that already have their data
-  keep working.
+- A build works with one version of the game. If the website replaces it and no
+  archived copy exists, new installs need a new release of this project or an
+  `index.pck` you saved earlier. Copies that already have their data keep
+  working.
 - The Windows build has been run under Wine, not yet on Windows itself.
-- Lighting differs slightly in two places. Godot lights each object with at
-  most eight lamps, which leaves half of the antechamber dark in the original.
-  This port has no such limit.
 
 ## License
 

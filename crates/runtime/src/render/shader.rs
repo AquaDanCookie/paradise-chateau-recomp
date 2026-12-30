@@ -14,7 +14,7 @@ pub struct Uniform {
 }
 pub struct Sampler {
     pub name: String,
-    pub loc: glow::UniformLocation,
+    pub loc: Option<glow::UniformLocation>,
     pub linear: bool,
     pub mips: bool,
     pub repeat: bool,
@@ -203,7 +203,8 @@ pub fn parse(code: &str) -> Source {
 }
 
 const COMMON: &str = "#version 330 core\n#define PI 3.14159265358979\n#define TAU 6.28318530717959\n#define E 2.71828182845905\nuniform float TIME;\nuniform vec2 u_view_size;\n#define VIEWPORT_SIZE u_view_size\n#define SCREEN_PIXEL_SIZE (1.0 / u_view_size)\n";
-pub const LIGHTS: usize = 16;
+/// Lights of each kind per object, the engine's default for this renderer.
+pub const LIGHTS: usize = 8;
 
 fn stage(s: &Source, vert: bool) -> String {
     let mut o = String::new();
@@ -233,6 +234,8 @@ layout(location=0) in vec3 a_pos; layout(location=1) in vec3 a_nrm; layout(locat
 layout(location=6) in mat4 i_xf; layout(location=10) in vec4 i_col; layout(location=11) in vec4 i_data;
 uniform mat4 u_model, u_view, u_inv_view, u_proj, u_inv_proj, u_shadow; uniform bool u_inst; uniform int u_billboard; uniform vec4 u_tint; uniform float u_grow;
 out vec3 v_vertex, v_normal, v_tangent, v_binormal, v_opos, v_onrm; out vec4 v_color, v_shadow; out vec2 v_uv, v_uv2;
+out vec3 v_dl, v_sl; uniform bool u_vertex_lit; uniform float u_vertex_rough; uniform int u_diffuse, u_specular, u_pass;
+uniform int u_omni_n, u_spot_n, u_dir_n; uniform vec4 u_omni_pos[{LIGHTS}], u_omni_col[{LIGHTS}], u_spot_pos[{LIGHTS}], u_spot_col[{LIGHTS}], u_spot_dir[{LIGHTS}], u_dir_dir[4], u_dir_col[4]; uniform vec2 u_omni_ext[{LIGHTS}], u_spot_ext[{LIGHTS}];
 vec3 VERTEX, NORMAL, TANGENT, BINORMAL; vec4 COLOR, INSTANCE_CUSTOM, POSITION; vec2 UV, UV2; mat4 MODEL_MATRIX, MODELVIEW_MATRIX; mat3 MODELVIEW_NORMAL_MATRIX;
 #define VIEW_MATRIX u_view
 #define INV_VIEW_MATRIX u_inv_view
@@ -240,6 +243,12 @@ vec3 VERTEX, NORMAL, TANGENT, BINORMAL; vec4 COLOR, INSTANCE_CUSTOM, POSITION; v
 #define INV_PROJECTION_MATRIX u_inv_proj
 {}{}
 void gd_vertex() {{{}}}
+float falloff(float d, float inv, float k) {{ float n = d * inv; n *= n; n *= n; n = max(1.0 - n, 0.0); return n * n * pow(max(d, 0.0001), -k); }}
+void lit(vec3 N, vec3 L, vec3 V, vec3 col) {{
+    float r = u_vertex_rough, cl = max(min(dot(N, L), 1.0), 0.0);
+    v_dl += col * (u_diffuse == 2 ? max(0.0, (cl + r) / ((1.0 + r) * (1.0 + r))) : cl) / PI;
+    if (u_specular != 2) {{ float q = 1.2 - r, m = q * q * q * q * q * 2000.0; v_sl += col * pow(clamp(dot(N, normalize(V + L)), 0.0, 1.0), m) * (m + 2.0) / (8.0 * PI) * cl; }}
+}}
 void main() {{
     MODEL_MATRIX = u_inst ? u_model * i_xf : u_model;
     if (u_billboard == 1) MODELVIEW_MATRIX = VIEW_MATRIX * mat4(vec4(normalize(INV_VIEW_MATRIX[0].xyz) * length(MODEL_MATRIX[0].xyz), 0.0), vec4(normalize(INV_VIEW_MATRIX[1].xyz) * length(MODEL_MATRIX[1].xyz), 0.0), vec4(normalize(INV_VIEW_MATRIX[2].xyz) * length(MODEL_MATRIX[2].xyz), 0.0), MODEL_MATRIX[3]);
@@ -252,10 +261,19 @@ void main() {{
     vec4 p = MODELVIEW_MATRIX * vec4(VERTEX, 1.0);
     v_vertex = p.xyz; v_normal = MODELVIEW_NORMAL_MATRIX * NORMAL; v_tangent = MODELVIEW_NORMAL_MATRIX * TANGENT; v_binormal = MODELVIEW_NORMAL_MATRIX * BINORMAL; v_color = COLOR; v_uv = UV; v_uv2 = UV2;
     v_shadow = u_shadow * u_inv_view * p;
+    v_dl = v_sl = vec3(0.0);
+    if (u_vertex_lit) {{
+        vec3 N = normalize(v_normal), V = -normalize(v_vertex);
+        for (int i = 0; i < (u_pass == 1 ? 1 : u_dir_n); i++) lit(N, u_dir_dir[i].xyz, V, u_dir_col[i].rgb);
+        if (u_pass == 0) {{
+            for (int i = 0; i < u_omni_n; i++) {{ vec3 r = u_omni_pos[i].xyz - v_vertex; float d = length(r); lit(N, r / d, V, u_omni_col[i].rgb * falloff(d, u_omni_pos[i].w, u_omni_ext[i].x)); }}
+            for (int i = 0; i < u_spot_n; i++) {{ vec3 r = u_spot_pos[i].xyz - v_vertex; float d = length(r); vec3 L = r / d; float ca = u_spot_dir[i].w, sc = max(dot(-L, u_spot_dir[i].xyz), ca), rim = max(0.0001, (1.0 - sc) / (1.0 - ca)); lit(N, L, V, u_spot_col[i].rgb * falloff(d, u_spot_pos[i].w, u_spot_ext[i].x) * (1.0 - pow(rim, u_spot_ext[i].y))); }}
+        }}
+    }}
     gl_Position = {};
 }}", stage(s, true), s.body, s.vertex, if pos { "POSITION" } else { "u_proj * p" });
     let f = format!("{COMMON}
-in vec3 v_vertex, v_normal, v_tangent, v_binormal, v_opos, v_onrm; in vec4 v_color, v_shadow; in vec2 v_uv, v_uv2; out vec4 o_color;
+in vec3 v_vertex, v_normal, v_tangent, v_binormal, v_opos, v_onrm; in vec4 v_color, v_shadow; in vec2 v_uv, v_uv2; in vec3 v_dl, v_sl; uniform bool u_vertex_lit; out vec4 o_color;
 uniform mat4 u_model, u_view, u_inv_view, u_proj, u_inv_proj; uniform bool u_unshaded, u_opaque, u_depth_only; uniform int u_diffuse, u_specular, u_pass, u_tonemap; uniform float u_white, u_exposure;
 uniform int u_omni_n, u_spot_n, u_dir_n; uniform vec4 u_omni_pos[{LIGHTS}], u_omni_col[{LIGHTS}], u_spot_pos[{LIGHTS}], u_spot_col[{LIGHTS}], u_spot_dir[{LIGHTS}], u_dir_dir[4], u_dir_col[4]; uniform vec2 u_omni_ext[{LIGHTS}], u_spot_ext[{LIGHTS}];
 uniform vec4 u_ambient, u_fog; uniform vec4 u_fog_depth; uniform bool u_fog_on; uniform sampler2D u_shadow_map; uniform float u_shadow_opacity;
@@ -302,12 +320,16 @@ void main() {{
         if (u_pass == 1) {{
             vec3 q = v_shadow.xyz / v_shadow.w * 0.5 + 0.5; float s = 1.0;
             if (q.z < 1.0 && all(greaterThan(q.xy, vec2(0.0))) && all(lessThan(q.xy, vec2(1.0)))) {{ s = 0.0; vec2 px = 1.0 / vec2(textureSize(u_shadow_map, 0)); for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) s += texture(u_shadow_map, q.xy + vec2(x, y) * px).r < q.z - 0.0006 ? 0.0 : 1.0; s /= 9.0; }}
-            lit(N, u_dir_dir[0].xyz, VIEW, u_dir_col[0].rgb, mix(1.0, s, u_shadow_opacity), f0, u_dir_col[0].a);
+            if (u_vertex_lit) {{ dl = v_dl * mix(1.0, s, u_shadow_opacity); sl = v_sl * f0 * mix(1.0, s, u_shadow_opacity); }}
+            else lit(N, u_dir_dir[0].xyz, VIEW, u_dir_col[0].rgb, mix(1.0, s, u_shadow_opacity), f0, u_dir_col[0].a);
             o_color = vec4(to_srgb(tone((dl * alb * (1.0 - METALLIC) + sl) * u_exposure)), ALPHA); return;
         }}
-        for (int i = 0; i < u_dir_n; i++) lit(N, u_dir_dir[i].xyz, VIEW, u_dir_col[i].rgb, 1.0, f0, u_dir_col[i].a);
-        for (int i = 0; i < u_omni_n; i++) {{ vec3 r = u_omni_pos[i].xyz - VERTEX; float d = length(r); lit(N, r / d, VIEW, u_omni_col[i].rgb, falloff(d, u_omni_pos[i].w, u_omni_ext[i].x), f0, u_omni_col[i].a); }}
-        for (int i = 0; i < u_spot_n; i++) {{ vec3 r = u_spot_pos[i].xyz - VERTEX; float d = length(r); vec3 L = r / d; float ca = u_spot_dir[i].w, sc = max(dot(-L, u_spot_dir[i].xyz), ca), rim = max(0.0001, (1.0 - sc) / (1.0 - ca)); lit(N, L, VIEW, u_spot_col[i].rgb, falloff(d, u_spot_pos[i].w, u_spot_ext[i].x) * (1.0 - pow(rim, u_spot_ext[i].y)), f0, u_spot_col[i].a); }}
+        if (u_vertex_lit) {{ dl = v_dl; sl = v_sl * f0; }}
+        else {{
+            for (int i = 0; i < u_dir_n; i++) lit(N, u_dir_dir[i].xyz, VIEW, u_dir_col[i].rgb, 1.0, f0, u_dir_col[i].a);
+            for (int i = 0; i < u_omni_n; i++) {{ vec3 r = u_omni_pos[i].xyz - VERTEX; float d = length(r); lit(N, r / d, VIEW, u_omni_col[i].rgb, falloff(d, u_omni_pos[i].w, u_omni_ext[i].x), f0, u_omni_col[i].a); }}
+            for (int i = 0; i < u_spot_n; i++) {{ vec3 r = u_spot_pos[i].xyz - VERTEX; float d = length(r); vec3 L = r / d; float ca = u_spot_dir[i].w, sc = max(dot(-L, u_spot_dir[i].xyz), ca), rim = max(0.0001, (1.0 - sc) / (1.0 - ca)); lit(N, L, VIEW, u_spot_col[i].rgb, falloff(d, u_spot_pos[i].w, u_spot_ext[i].x) * (1.0 - pow(rim, u_spot_ext[i].y)), f0, u_spot_col[i].a); }}
+        }}
         c = (dl * alb + u_ambient.rgb * alb * AO) * (1.0 - METALLIC) + sl + to_lin(EMISSION);
     }}
     if (u_fog_on) {{ float z = length(VERTEX), a = u_fog_depth.w > 0.5 ? pow(smoothstep(u_fog_depth.x, u_fog_depth.y, z), u_fog_depth.z) * u_fog.a : 1.0 - exp(min(0.0, -z * u_fog.a)); c = mix(c, u_fog.rgb, a); }}
@@ -351,7 +373,7 @@ pub fn build(gl: &glow::Context, s: &Source, src: (String, String)) -> Result<Pr
         }
         let (mut uniforms, mut samplers) = (FxHashMap::default(), vec![]);
         for u in &s.uniforms {
-            let Some(loc) = gl.get_uniform_location(id, &u.name) else { continue };
+            let loc = gl.get_uniform_location(id, &u.name);
             if u.ty.starts_with("sampler") {
                 let h = |k: &str| u.hint.contains(k);
                 samplers.push(Sampler {
@@ -370,6 +392,7 @@ pub fn build(gl: &glow::Context, s: &Source, src: (String, String)) -> Result<Pr
                 });
                 continue;
             }
+            let Some(loc) = loc else { continue };
             let n = match u.ty.as_str() {
                 "vec2" => 2,
                 "vec3" => 3,

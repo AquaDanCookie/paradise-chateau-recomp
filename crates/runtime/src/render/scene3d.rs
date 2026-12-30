@@ -23,6 +23,13 @@ pub struct Scene {
     quad_buf: glow::Buffer,
     shadow: (glow::Framebuffer, Texture),
     empty: glow::VertexArray,
+    picks: RefCell<FxHashMap<u64, Pick>>,
+}
+/// The lights an object is drawn with. `near` is every light whose bounds overlap the object's.
+struct Pick {
+    near: Vec<u64>,
+    used: Rc<Vec<u64>>,
+    frame: u64,
 }
 const SHADOW: i32 = 4096;
 
@@ -42,6 +49,7 @@ struct Draw {
     bb: Aabb,
     priority: i64,
     shadow: bool,
+    lit: Option<Rc<Vec<u64>>>,
 }
 #[derive(Clone)]
 struct Sprite {
@@ -62,6 +70,12 @@ struct Light {
     cone_att: f32,
     shadow: Option<f32>,
     id: u64,
+    bb: Aabb,
+    /// Range times energy, the engine's weight for ranking lights.
+    weight: f32,
+    mask: i64,
+    /// False when faded out or on a layer the camera does not draw. Such a light still takes a slot.
+    on: bool,
 }
 
 impl Scene {
@@ -98,6 +112,7 @@ impl Scene {
             quad_buf,
             shadow: (f, t),
             empty: gl.create_vertex_array()?,
+            picks: Default::default(),
         })
     }
     pub unsafe fn purge(&self, gl: &glow::Context, f: u64) {
@@ -113,6 +128,7 @@ impl Scene {
             }
             k
         });
+        self.picks.borrow_mut().retain(|_, p| p.frame + 1800 > f);
         self.insts.borrow_mut().retain(|_, m| {
             let k = m.2 + 1800 > f;
             if !k {
@@ -185,17 +201,20 @@ impl Renderer {
         out: &mut Vec<Draw>,
         lights: &mut Vec<Light>,
         env: &mut Option<Obj>,
+        bounds: &mut Vec<(usize, usize, Obj, Aabb)>,
     ) {
         if o.class.n3d {
             if !o.pb(N::visible) {
                 return;
             }
             if o.is(N::Light3D) {
-                if let Some(l) = light(o, cam) {
-                    lights.push(l);
-                }
+                lights.push(light(o, cam, mask));
             } else if o.is(N::VisualInstance3D) && o.pi(N::layers) & mask != 0 {
-                self.instance(o, cam, out);
+                let from = out.len();
+                let whole = self.instance(o, cam, out);
+                if let Some(bb) = out[from..].iter().map(|d| d.bb).reduce(|a, b| a.merge(b)) {
+                    bounds.push((from, out.len(), o.clone(), whole.unwrap_or(bb)));
+                }
             }
         } else if o.is(N::WorldEnvironment) {
             if let Some(e) = o.po(N::environment) {
@@ -210,10 +229,11 @@ impl Renderer {
             if c.is(N::Viewport) && c.pb(N::own_world_3d) {
                 continue;
             }
-            self.gather(c, cam, mask, out, lights, env);
+            self.gather(c, cam, mask, out, lights, env, bounds);
         }
     }
-    unsafe fn instance(&self, o: &Obj, cam: &Transform3D, out: &mut Vec<Draw>) {
+    /// Queues everything one node draws. Returns its bounds when they differ from what it draws.
+    unsafe fn instance(&self, o: &Obj, cam: &Transform3D, out: &mut Vec<Draw>) -> Option<Aabb> {
         let xf = gx(o);
         let (inv, over) = (cam.affine_inverse(), o.po(N::material_override));
         let shadow = o.pi(N::cast_shadow) != 0;
@@ -234,6 +254,7 @@ impl Renderer {
                         bb,
                         priority: p,
                         shadow: shadow && first,
+                        lit: None,
                     });
                     first = false;
                     match m.and_then(|m| m.po(N::next_pass)) {
@@ -242,10 +263,12 @@ impl Renderer {
                     }
                 }
             };
+        let mut whole: Option<Aabb> = None;
         match o.class.name {
             N::MeshInstance3D => {
-                let Some(m) = o.po(N::mesh) else { return };
+                let Some(m) = o.po(N::mesh) else { return None };
                 let s = mesh::surfaces(&m);
+                whole = s.iter().map(|s| s.aabb()).reduce(|a, b| a.merge(b));
                 for (i, (g, s)) in self.gpu(m.id, m.version.get(), &s).into_iter().zip(s.iter()).enumerate() {
                     let mat = over
                         .clone()
@@ -257,13 +280,13 @@ impl Renderer {
                 }
             }
             N::MultiMeshInstance3D => {
-                let Some(mm) = o.po(N::multimesh) else { return };
-                let Some(m) = mm.po(N::mesh) else { return };
+                let Some(mm) = o.po(N::multimesh) else { return None };
+                let Some(m) = mm.po(N::mesh) else { return None };
                 let d = mm.ext::<mesh::Multi>();
                 let vis = mm.pi(N::visible_instance_count);
                 let n = d.xf.borrow().len().min(if vis < 0 { usize::MAX } else { vis as usize });
                 if n == 0 {
-                    return;
+                    return None;
                 }
                 let gl = &self.gl;
                 let mut ib = self.scene.insts.borrow_mut();
@@ -309,10 +332,10 @@ impl Renderer {
                 }
             }
             N::Sprite3D | N::AnimatedSprite3D => {
-                let Some((t, src, dst)) = texture::sprite_quad(o) else { return };
+                let Some((t, src, dst)) = texture::sprite_quad(o) else { return None };
                 let f = texture::size(&t);
                 if f.x <= 0.0 {
-                    return;
+                    return None;
                 }
                 let (tex, mips) = self.texture(&t);
                 let (a, e, k) = (src.position / f, src.end() / f, o.pf(N::pixel_size));
@@ -338,7 +361,7 @@ impl Renderer {
                 );
             }
             N::Label3D => {
-                let Some(font) = o.po(N::font).or_else(crate::text::fallback_font) else { return };
+                let Some(font) = o.po(N::font).or_else(crate::text::fallback_font) else { return None };
                 let (size, k) = (o.pi(N::font_size) as u32, o.pf(N::pixel_size));
                 let b = crate::text::layout(
                     &[crate::text::Span {
@@ -408,9 +431,9 @@ impl Renderer {
             }
             N::CPUParticles3D => {
                 if !o.has_ext() {
-                    return;
+                    return None;
                 }
-                let Some(m) = o.po(N::mesh) else { return };
+                let Some(m) = o.po(N::mesh) else { return None };
                 let s = mesh::surfaces(&m);
                 let g = self.gpu(m.id, m.version.get(), &s);
                 for p in o.ext::<physics2::Emitter>().list.borrow().iter().filter(|p| p.alive) {
@@ -433,6 +456,7 @@ impl Renderer {
             }
             _ if o.is(N::CSGShape3D) && mesh::csg_root(o) => {
                 let s = mesh::csg(o);
+                whole = s.iter().map(|s| s.aabb()).reduce(|a, b| a.merge(b));
                 for (g, s) in self.gpu(o.id, o.version.get(), &s).into_iter().zip(s.iter()) {
                     add(
                         Shape::Mesh(g.0, g.1, g.2),
@@ -446,13 +470,27 @@ impl Renderer {
             }
             _ => {}
         }
+        let (custom, margin) = (o.p(N::custom_aabb).aabb(), o.pf(N::extra_cull_margin));
+        if custom != Aabb::default() {
+            whole = Some(custom);
+        }
+        whole.map(|b| {
+            xf.xform_aabb(Aabb {
+                position: b.position - Vector3::splat(margin),
+                size: b.size + Vector3::splat(margin * 2.0),
+            })
+        })
     }
 
     pub(super) unsafe fn world(&self, cam: &Obj, v: &Obj, t: &Target) {
         let gl = &self.gl;
         let cx = camera_xf(cam);
-        let (mut draws, mut lights, mut env) = (vec![], vec![], None);
-        self.gather(&world_of(v), &cx, cam.pi(N::cull_mask), &mut draws, &mut lights, &mut env);
+        let (mut draws, mut lights, mut env, mut bounds) = (vec![], vec![], None, vec![]);
+        self.gather(&world_of(v), &cx, cam.pi(N::cull_mask), &mut draws, &mut lights, &mut env, &mut bounds);
+        for (from, to, o, bb) in bounds {
+            let lit = self.pick(&o, bb, &lights);
+            draws[from..to].iter_mut().for_each(|d| d.lit = Some(lit.clone()));
+        }
         let env = cam.po(N::environment).or(env);
         let view = cx.affine_inverse();
         let mut proj = projection(cam, Vector2::new(t.w as f32, t.h as f32));
@@ -726,6 +764,9 @@ impl Renderer {
                 std.map(|s| s.pi(N::billboard_mode)).or(sp.map(|s| s.pi(N::billboard))).unwrap_or(0)
             } as i32,
         );
+        let per_vertex = std.filter(|s| s.pi(N::shading_mode) == 2);
+        gl.uniform_1_i32(l("u_vertex_lit").as_ref(), per_vertex.is_some() as i32);
+        gl.uniform_1_f32(l("u_vertex_rough").as_ref(), per_vertex.map_or(1.0, |s| s.pf(N::roughness)));
         gl.uniform_1_f32(l("u_grow").as_ref(), std.filter(|s| s.pb(N::grow)).map_or(0.0, |s| s.pf(N::grow_amount)));
         gl.uniform_4_f32(l("u_tint").as_ref(), d.tint.r, d.tint.g, d.tint.b, d.tint.a);
         for (n, v) in [
@@ -877,8 +918,40 @@ impl Renderer {
             let (tex, mips) = r.unwrap_or((if t == N::emission_texture { self.black } else { self.white }, false));
             let glyph = sp.is_some_and(|x| x.glyphs);
             self.bind(k as u32, tex, self.sampler(filt & 1 == 1 || glyph, filt >= 2 && mips, rep));
-            gl.uniform_1_i32(Some(&q.loc), k as i32);
+            gl.uniform_1_i32(q.loc.as_ref(), k as i32);
         }
+    }
+    /// Chooses an object's lights as the engine does: the best few of each kind, ranked by distance over
+    /// range times energy. The choice stands until a different set of lights overlaps the object.
+    fn pick(&self, o: &Obj, bb: Aabb, lights: &[Light]) -> Rc<Vec<u64>> {
+        let layers = o.pi(N::layers);
+        let near: Vec<&Light> =
+            lights.iter().filter(|l| l.kind != 0 && l.mask & layers != 0 && l.bb.intersects(bb)).collect();
+        let mut picks = self.scene.picks.borrow_mut();
+        let frame = self.frame.get();
+        if let Some(p) = picks.get_mut(&o.id) {
+            if p.near.len() == near.len() && p.near.iter().zip(&near).all(|(a, b)| *a == b.id) {
+                p.frame = frame;
+                return p.used.clone();
+            }
+        }
+        let c = bb.center();
+        let mut used = vec![];
+        for kind in [1, 2] {
+            let score = |l: &Light| c.distance_to(l.bb.center()) / l.weight.max(0.01);
+            let mut s: Vec<(f32, u64)> = near.iter().filter(|l| l.kind == kind).map(|l| (score(l), l.id)).collect();
+            if s.len() > shader::LIGHTS {
+                s.sort_by(|a, b| a.0.total_cmp(&b.0));
+                if std::env::var_os("PC_VERBOSE").is_some() {
+                    eprintln!("lights {} {} of {}: {:?}", o.n().name.borrow(), kind, s.len(), &s[6..s.len().min(11)]);
+                }
+                s.truncate(shader::LIGHTS);
+            }
+            used.extend(s.into_iter().map(|l| l.1));
+        }
+        let used = Rc::new(used);
+        picks.insert(o.id, Pick { near: near.iter().map(|l| l.id).collect(), used: used.clone(), frame });
+        used
     }
     unsafe fn lights(&self, p: &Program, d: &Draw, f: &Frame, lights: &[Light], pass: i32, sun: Option<usize>) {
         let gl = &self.gl;
@@ -894,23 +967,12 @@ impl Renderer {
             return;
         }
         gl.uniform_1_i32(l("u_shadow_map").as_ref(), 14);
-        let c = d.bb.center();
-        let near = |x: &Light| {
-            let b = d.bb;
-            let q = x.pos.max(b.position).min(b.end());
-            q.distance_to(x.pos) < x.range
-        };
+        let lit = d.lit.as_deref().map_or(&[][..], |l| l);
         for (kind, names) in [
             (1u8, ["u_omni_n", "u_omni_pos", "u_omni_col", "u_omni_ext"]),
             (2, ["u_spot_n", "u_spot_pos", "u_spot_col", "u_spot_ext"]),
         ] {
-            let mut s: Vec<&Light> = lights.iter().filter(|x| x.kind == kind && near(x)).collect();
-            if s.len() > shader::LIGHTS {
-                s.sort_by(|a, b| {
-                    (a.pos.distance_to(c) / a.range, a.id).partial_cmp(&(b.pos.distance_to(c) / b.range, b.id)).unwrap()
-                });
-                s.truncate(shader::LIGHTS);
-            }
+            let s: Vec<&Light> = lights.iter().filter(|x| x.kind == kind && x.on && lit.contains(&x.id)).collect();
             gl.uniform_1_i32(l(names[0]).as_ref(), s.len() as i32);
             if s.is_empty() {
                 continue;
@@ -956,7 +1018,7 @@ struct Frame {
     depth_only: bool,
 }
 
-fn light(o: &Obj, cam: &Transform3D) -> Option<Light> {
+fn light(o: &Obj, cam: &Transform3D, layers: i64) -> Light {
     let t = gx(o);
     let mut e = o.pf(N::light_energy) * std::f32::consts::PI * if o.pb(N::light_negative) { -1.0 } else { 1.0 };
     let (kind, range, att, cone, cone_att) = match o.class.name {
@@ -970,19 +1032,24 @@ fn light(o: &Obj, cam: &Transform3D) -> Option<Light> {
         ),
         _ => (0, 1.0, 1.0, 0.0, 0.0),
     };
+    let mut on = o.pi(N::layers) & layers != 0;
     if kind != 0 && o.pb(N::distance_fade_enabled) {
         let (d, b, l) = (cam.origin.distance_to(t.origin), o.pf(N::distance_fade_begin), o.pf(N::distance_fade_length));
         if d > b {
-            if d > b + l {
-                return None;
-            }
+            on &= d <= b + l;
             let x = 1.0 - (d - b) / l;
             e *= x * x * (3.0 - 2.0 * x);
         }
     }
     let c = o.p(N::light_color).color().to_linear();
     let z = t.basis.col(2).normalized();
-    Some(Light {
+    let reach = if kind == 2 && o.pf(N::spot_angle) <= 90.0 {
+        let w = o.pf(N::spot_angle).to_radians().sin() * range;
+        Aabb { position: Vector3::new(-w, -w, -range), size: Vector3::new(w * 2.0, w * 2.0, range) }
+    } else {
+        Aabb { position: Vector3::splat(-range), size: Vector3::splat(range * 2.0) }
+    };
+    Light {
         kind,
         pos: t.origin,
         dir: if kind == 0 { z } else { -z },
@@ -994,5 +1061,9 @@ fn light(o: &Obj, cam: &Transform3D) -> Option<Light> {
         cone_att,
         shadow: (kind == 0 && o.pb(N::shadow_enabled)).then(|| o.pf(N::shadow_opacity)),
         id: o.id,
-    })
+        bb: t.xform_aabb(reach),
+        weight: range * o.pf(N::light_energy),
+        mask: o.pi(N::light_cull_mask),
+        on,
+    }
 }

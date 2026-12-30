@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const SITE: &str = "https://paradisechateau.com/";
+/// The Wayback Machine's copy closest to this build's release date, as the original bytes (`id_`).
+const ARCHIVE: &str = "https://web.archive.org/web/20261230id_/https://paradisechateau.com/";
 /// Artwork the website draws around the game. The game runs without it.
 const EXTRAS: [&str; 2] = ["border-tile.png", "border-frame.png"];
 
@@ -38,9 +40,8 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn fetch(name: &str, size: u64, progress: Option<&AtomicU32>) -> Result<Vec<u8>, String> {
-    let url = format!("{SITE}{name}");
-    let r = ureq::get(&url)
+fn fetch(url: &str, size: u64, progress: Option<&AtomicU32>) -> Result<Vec<u8>, String> {
+    let r = ureq::get(url)
         .header("User-Agent", "paradise-chateau-recomp")
         .call()
         .map_err(|e| format!("Could not download {url}\n{e}"))?;
@@ -61,8 +62,23 @@ fn fetch(name: &str, size: u64, progress: Option<&AtomicU32>) -> Result<Vec<u8>,
         }
     }
 }
+/// Gets the pack from the website, or from the archive once the website has a different version or none.
+fn fetch_pack(sources: &[String], progress: &AtomicU32) -> Result<Vec<u8>, String> {
+    let mut first = None;
+    for url in sources {
+        let got = fetch(url, crate::generated::PACK_SIZE, Some(progress));
+        match got.and_then(|b| if matches(&b) { Ok(b) } else { Err(changed()) }) {
+            Ok(b) => return Ok(b),
+            Err(e) => {
+                eprintln!("{url}: {e}");
+                first.get_or_insert(e);
+            }
+        }
+    }
+    Err(first.unwrap_or_else(changed))
+}
 fn changed() -> String {
-    "The game data on the website does not match this build. The website has probably been updated since. Look for a newer release of this program.".into()
+    "The website no longer has the version of the game this build was made for, and no archived copy could be downloaded.\nLook for a newer release of this program, or put the original index.pck in a folder named \"data\" next to it.".into()
 }
 
 /// Writes through a temporary file, so an interrupted start never leaves half a file behind.
@@ -95,18 +111,17 @@ pub fn load(home: &Path, progress: &AtomicU32) -> Result<Files, String> {
     let pack = match pack {
         Some(p) => p,
         None => {
-            let b = fetch(
-                &format!("index.pck?v={}", crate::generated::PACK_VERSION),
-                crate::generated::PACK_SIZE,
-                Some(progress),
-            )?;
-            if !matches(&b) {
-                return Err(changed());
+            let file = format!("index.pck?v={}", crate::generated::PACK_VERSION);
+            let mut sources = vec![format!("{SITE}{file}"), format!("{ARCHIVE}{file}"), format!("{ARCHIVE}index.pck")];
+            if let Ok(u) = std::env::var("PC_DATA_URL") {
+                sources.insert(0, u);
             }
+            let b = fetch_pack(&sources, progress)?;
             store(&own.join("index.pck"), &b)?;
             for n in EXTRAS {
                 if find(n).is_none() {
-                    if let Ok(b) = fetch(n, 1 << 24, None) {
+                    let got = [SITE, ARCHIVE].iter().find_map(|u| fetch(&format!("{u}{n}"), 1 << 24, None).ok());
+                    if let Some(b) = got {
                         let _ = store(&own.join(n), &b);
                     }
                 }
