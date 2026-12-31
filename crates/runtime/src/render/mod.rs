@@ -594,8 +594,12 @@ impl Renderer {
         let mut l = draw2d::build(v);
         let (k, opts) = (menu::scale(), menu::opts());
         if k != 1.0 {
+            // The picture's size is rounded to whole pixels, so what reaches its edge has to reach the last pixel.
+            let (size, full) = (crate::camera::viewport_size(v), [t.w as f32, t.h as f32]);
             for v in &mut l.v {
-                v.p = v.p.map(|p| p * k);
+                for (i, end) in [size.x, size.y].into_iter().enumerate() {
+                    v.p[i] = if v.p[i] == end { full[i] } else { v.p[i] * k };
+                }
             }
             for r in l.cmds.iter_mut().filter_map(|c| c.clip.as_mut()) {
                 *r = Rect2::from(r.position * k, r.size * k);

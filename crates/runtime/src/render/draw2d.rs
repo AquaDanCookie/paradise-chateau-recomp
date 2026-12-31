@@ -351,6 +351,18 @@ impl Pen<'_> {
         }
     }
 }
+/// Some of the game's screen fades and boards have a fixed size that covers 640x480. In a wider picture they have to
+/// cover all of it as well.
+fn cover(t: &Transform2D, r: Rect2) -> Rect2 {
+    let v = crate::menu::view();
+    let (a, b) = (t.xform(r.position), t.xform(r.end()));
+    if v.x <= 640 || b.x - a.x < 640.0 || a.y > 0.0 || b.y < v.y as f32 {
+        return r;
+    }
+    let back = t.affine_inverse();
+    let from = back.xform(Vector2::new(a.x.min(0.0), a.y));
+    Rect2::from(from, back.xform(Vector2::new(b.x.max(v.x as f32), b.y)) - from)
+}
 fn rounded(r: Rect2, rad: [f32; 4], n: usize) -> Vec<Vector2> {
     let (a, b) = (r.position, r.end());
     let c = [
@@ -539,10 +551,10 @@ fn item(i: &Item, l: &mut List) {
     let size = o.n().place.size.get();
     let full = Rect2::from(Vector2::ZERO, size);
     match o.class.name {
-        N::ColorRect => p.fill(full, o.p(N::color).color()),
+        N::ColorRect => p.fill(cover(&p.t, full), o.p(N::color).color()),
         N::Panel | N::PanelContainer => {
             if let Some(s) = theme::style(o, N::panel) {
-                p.style(&s, full);
+                p.style(&s, cover(&p.t, full));
             }
         }
         N::TextureRect => {

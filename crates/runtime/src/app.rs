@@ -174,7 +174,11 @@ fn stage(physics: bool, delta: f64, script: Option<&mut Script>) {
 }
 /// Walks with the keyboard, through the same calls the game makes while the mouse is held.
 fn walk() {
-    thread_local!(static LAST: std::cell::Cell<Option<(Vector2, Vector3, Vector3)>> = const { std::cell::Cell::new(None) });
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(Vector2, Vector3, Vector3)>> = const { std::cell::Cell::new(None) };
+        /// On a diagonal the character keeps facing sideways because it already did.
+        static SIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
     let stick = if menu::opts().keys { input::walk() } else { Vector2::ZERO };
     let last = LAST.with(|l| l.take());
     if stick == Vector2::ZERO && last.is_none() {
@@ -205,7 +209,19 @@ fn walk() {
         let dir = match last {
             // The game cuts between cameras. Keep walking the same way until the keys change.
             Some((old, dir, was)) if old == stick && was.dot(ahead) < 0.97 => return Some((stick, dir, was)),
-            _ => callv(&s, name("_joystick_direction"), &[(&p).into(), (&k).into(), stick.into()]).vec3(),
+            _ => {
+                // The game shows the side or the back by which way counts more. Keys make both exactly equal, which
+                // would flip on every rounding error, so the one held first gets a hair more.
+                let side = match last {
+                    _ if stick.x == 0.0 || stick.y == 0.0 => stick.x != 0.0,
+                    Some(_) => SIDE.with(|s| s.get()),
+                    None => false,
+                };
+                SIDE.with(|s| s.set(side));
+                let lean = if side { Vector2::new(1.03, 1.0) } else { Vector2::new(1.0, 1.03) };
+                let stick = Vector2::new(stick.x * lean.x, stick.y * lean.y);
+                callv(&s, name("_joystick_direction"), &[(&p).into(), (&k).into(), stick.into()]).vec3()
+            }
         };
         Some((stick, dir, ahead))
     };
@@ -316,6 +332,15 @@ impl Script {
             let mut next = true;
             match c[0].as_str() {
                 "wait" => self.wait = f(1) as u32,
+                "face" => {
+                    if let Some(p) = player() {
+                        println!(
+                            "FACE {} {}",
+                            try_get(&p, name("_facing")).map_or(-1, |v| v.int()),
+                            callv(&p, name("get_anim_state"), &[]).text()
+                        );
+                    }
+                }
                 "down" | "up" => key(input::keycode(&c[1]), input::keycode(&c[1]), c[0] == "down", false, None),
                 "sleep" => self.until = Some(Instant::now() + std::time::Duration::from_secs_f32(f(1))),
                 "sample" => println!(

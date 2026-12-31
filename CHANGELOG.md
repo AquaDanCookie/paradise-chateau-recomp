@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.1.1] (2026-12-31)
+
+### Fixed
+
+- Walking diagonally with the keyboard made the character flicker between facing
+  sideways and facing forwards or back
+- In shapes wider than 4:3, fades to black left the right side of the picture
+  uncovered. The clock puzzle's board had gaps at its sides
+
 ## [1.1.0] (2026-12-30)
 
 ### Added
