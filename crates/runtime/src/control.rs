@@ -382,6 +382,19 @@ pub fn view_changed() {
     emit(&root(), N::size_changed, &[]);
 }
 
+/// With a saved game the main menu has a fifth button, which pushed the list up into the title. The rows then move a
+/// little closer together and down.
+pub fn space_menu(o: &Obj) {
+    if &*o.n().name.borrow() as &str != "ContinueButton" {
+        return;
+    }
+    let Some(list) = o.n().parent().filter(|p| &*p.n().name.borrow() as &str == "MainButtons") else { return };
+    let Some(area) = list.n().parent() else { return };
+    for (n, k, five, four) in [(&list, "separation", 19, 24), (&area, "margin_bottom", 36, 50)] {
+        callv(n, N::add_theme_constant_override, &[k.into(), Int(if o.pb(N::visible) { five } else { four })]);
+    }
+}
+
 // Rectangles
 
 fn parent_size(o: &Obj) -> Vector2 {

@@ -227,6 +227,9 @@ fn make_ready(o: &Obj) {
     }
     native::ready(o);
     hook(o, N::_ready, &[]);
+    if o.class.control {
+        crate::control::space_menu(o);
+    }
     // The display settings menu replaces the game's own window and fullscreen choice.
     if o.class.control && &*o.n().name.borrow() as &str == "DisplayModeRow" {
         o.put(N::visible, false.into());

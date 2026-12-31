@@ -306,6 +306,17 @@ impl Pen<'_> {
         self.geo(Tex::White, false, &v, &ix);
     }
     fn glyphs(&mut self, l: &text::Line, at: Vector2, c: Color, outline: u32, max: Option<usize>, own: bool) {
+        // At uneven scales a control can start between two pixels, where a glyph would lose a row of dots.
+        let shift = {
+            let (t, s) = (&self.t, crate::menu::scale());
+            let still = t.basis_xform(Vector2::new(1.0, 0.0)) == Vector2::new(1.0, 0.0);
+            let from = t.origin * s;
+            if s.fract() == 0.0 || !still {
+                Vector2::ZERO
+            } else {
+                (from.round() - from) / s
+            }
+        };
         for g in &l.g {
             if max.is_some_and(|m| g.ix >= m) {
                 return;
@@ -339,8 +350,8 @@ impl Pen<'_> {
                     Tex::Glyphs(k.page),
                     false,
                     Rect2::new(
-                        (px + k.left as f32) / s,
-                        (((at.y + fx.y) * s).round() - k.top as f32) / s,
+                        (px + k.left as f32) / s + shift.x,
+                        (((at.y + fx.y) * s).round() - k.top as f32) / s + shift.y,
                         k.w as f32 / s,
                         k.h as f32 / s,
                     ),
@@ -350,6 +361,24 @@ impl Pen<'_> {
             }
         }
     }
+}
+/// The guest book's paper is a fixed picture made for 640x480, while the book grows with a wider picture. This fills the
+/// book again, cropping the paper instead of stretching it.
+fn page(o: &Obj, src: Rect2, dst: Rect2) -> (Rect2, Rect2) {
+    let extra = (crate::menu::view().x - 640) as f32;
+    let Some(p) = o.n().parent().filter(|p| extra > 0.0 && p.class.control) else { return (src, dst) };
+    let (now, k, x) = (p.n().place.size.get().x, o.n().place.scale.get().x, o.n().place.pos.get().x);
+    let (a, b) = (x + dst.position.x * k, x + dst.end().x * k);
+    // Only a picture that used to reach from one edge to the other.
+    if k <= 0.0 || (a + b - (now - extra)).abs() > 4.0 || b - a < (now - extra) * 0.8 {
+        return (src, dst);
+    }
+    let part = (b - a) / (now - 2.0 * a);
+    let high = src.size.y * part;
+    (
+        Rect2::new(src.position.x, src.position.y + (src.size.y - high) * 0.5, src.size.x, high),
+        Rect2::new(dst.position.x, dst.position.y, dst.size.x / part, dst.size.y),
+    )
 }
 /// Some of the game's screen fades and boards have a fixed size that covers 640x480. In a wider picture they have to
 /// cover all of it as well.
@@ -648,6 +677,7 @@ fn item(i: &Item, l: &mut List) {
         }
         N::Sprite2D | N::AnimatedSprite2D => {
             if let Some((t, src, dst)) = texture::sprite_quad(o) {
+                let (src, dst) = page(o, src, dst);
                 let f = texture::size(&t);
                 let mut uv = Rect2::from(src.position / f, src.size / f);
                 if o.pb(N::flip_h) {

@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.1.2] (2026-12-31)
+
+### Changed
+
+- With a saved game, the main menu's buttons sit lower, so "Continue" no longer
+  touches the title
+
+### Fixed
+
+- In shapes wider than 4:3, the guest book's paper covered only part of the page
+- Text lost a row of dots in places at resolutions between whole steps, such as
+  1440x1080
+
 ## [1.1.1] (2026-12-31)
 
 ### Fixed

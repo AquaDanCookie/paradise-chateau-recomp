@@ -166,6 +166,7 @@ pub fn notify_visible(o: &Obj) {
     // Hidden containers are not arranged, so catch up when they appear.
     if o.class.control {
         crate::control::queue_sort(o);
+        crate::control::space_menu(o);
     }
     for c in o.n().kids() {
         if c.class.canvas && c.pb(N::visible) {
