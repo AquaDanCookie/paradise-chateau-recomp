@@ -84,6 +84,15 @@ The program is not signed, so SmartScreen may ask before the first start.
 Choose **More info**, then **Run anyway**. You need a graphics driver with
 OpenGL 3.3.
 
+### RecompLauncher
+
+Each release carries a `recomplauncher.json`, so
+[RecompLauncher](https://recomplauncher.com) can set the game up, show its
+settings and back up the saves. Its rules leave getting the game data to you:
+download [index.pck](https://paradisechateau.com/index.pck) (85 MB) and choose it
+when the launcher asks. Started from there, the game keeps its saves in the
+launcher's folder, downloads nothing, and leaves updates to the launcher.
+
 ### Game data
 
 The art, music and text belong to the game's authors and are not part of this
@@ -96,7 +105,8 @@ If the website has moved on to another version, the program looks for the
 original file in the Wayback Machine and accepts it only if the SHA-256 matches.
 `PC_DATA_URL` can name another place to download it from, under the same check.
 
-To set up a computer without internet access, download
+To use a file you already have, start the program with
+`--game=/path/to/index.pck`. To set up a computer without internet access, download
 [index.pck](https://paradisechateau.com/index.pck) elsewhere and put it in a
 folder named `data` next to the program. `border-tile.png` and
 `border-frame.png` from the same site are optional.

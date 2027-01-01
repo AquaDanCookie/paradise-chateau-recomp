@@ -1583,7 +1583,7 @@ dependencies = [
 
 [[package]]
 name = "paradise-chateau-recomp"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "flate2",
  "pc-format",
@@ -1621,14 +1621,14 @@ dependencies = [
 
 [[package]]
 name = "pc-format"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "ruzstd",
 ]
 
 [[package]]
 name = "pc-recompiler"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "pc-format",
  "sha2",
@@ -1636,7 +1636,7 @@ dependencies = [
 
 [[package]]
 name = "pc-runtime"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "arboard",
  "cpal",

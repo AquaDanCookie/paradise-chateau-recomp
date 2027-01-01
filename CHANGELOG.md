@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.0] (2027-01-01)
+
+### Added
+
+- Support for RecompLauncher: every release has a `recomplauncher.json` with the
+  setup, 15 settings and the place of the saves. Started from the launcher, the
+  game downloads nothing and leaves updates to it
+- `--game=<file>` starts the game with an `index.pck` from anywhere
+
 ## [1.1.2] (2026-12-31)
 
 ### Changed

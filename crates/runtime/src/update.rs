@@ -15,6 +15,8 @@ pub enum State {
 }
 pub struct Updater {
     pub version: &'static str,
+    /// A launcher keeps this copy up to date, so the game must not.
+    pub managed: bool,
     pub state: Arc<Mutex<State>>,
     /// Starts looking in the background. With `true` it also installs what it finds.
     pub run: Box<dyn Fn(bool)>,

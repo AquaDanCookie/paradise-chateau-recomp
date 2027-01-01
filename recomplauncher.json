@@ -1,0 +1,499 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Paradise Chateau Recompiled",
+  "repo": "AquaDanCookie/paradise-chateau-recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "The game data, index.pck, from Paradise Chateau version 0.3.5",
+      "help": "Download it from the game's own website: paradisechateau.com/index.pck (85 MB).",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "pck"
+          ]
+        }
+      ],
+      "dumps": [
+        {
+          "name": "version 0.3.5",
+          "size": 85356476,
+          "crc32": "0a145743"
+        }
+      ]
+    }
+  ],
+  "start": {
+    "program": [
+      "paradise-chateau.exe",
+      "paradise-chateau"
+    ],
+    "args": [
+      "--game={input:game}"
+    ],
+    "opens": "game"
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/save/display.cfg"
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "id": "shape",
+      "label": "Shape",
+      "group": "Picture",
+      "help": "Wider shapes show more of the room at the sides. Filling the window leaves no border around the game.",
+      "choices": [
+        {
+          "label": "4:3 (original)",
+          "set": {
+            "shape": "4:3"
+          }
+        },
+        {
+          "label": "16:9",
+          "set": {
+            "shape": "16:9"
+          }
+        },
+        {
+          "label": "16:10",
+          "set": {
+            "shape": "16:10"
+          }
+        },
+        {
+          "label": "21:9",
+          "set": {
+            "shape": "21:9"
+          }
+        },
+        {
+          "label": "Fill the window",
+          "set": {
+            "shape": "window"
+          }
+        }
+      ],
+      "defaults": {
+        "shape": "4:3"
+      }
+    },
+    {
+      "id": "resolution",
+      "label": "Resolution",
+      "group": "Picture",
+      "help": "How many pixels the game renders. Higher is sharper and needs a faster graphics card.",
+      "choices": [
+        {
+          "label": "240p",
+          "set": {
+            "height": "240"
+          }
+        },
+        {
+          "label": "480p (original)",
+          "set": {
+            "height": "480"
+          }
+        },
+        {
+          "label": "960p",
+          "set": {
+            "height": "960"
+          }
+        },
+        {
+          "label": "1080p",
+          "set": {
+            "height": "1080"
+          }
+        },
+        {
+          "label": "1440p",
+          "set": {
+            "height": "1440"
+          }
+        },
+        {
+          "label": "2160p",
+          "set": {
+            "height": "2160"
+          }
+        },
+        {
+          "label": "Match the window",
+          "set": {
+            "height": "0"
+          }
+        }
+      ],
+      "defaults": {
+        "height": "480"
+      }
+    },
+    {
+      "id": "scaling",
+      "label": "Scaling",
+      "group": "Picture",
+      "help": "Whole steps keep every game pixel the same size.",
+      "choices": [
+        {
+          "label": "Whole steps (original)",
+          "set": {
+            "fill": "false"
+          }
+        },
+        {
+          "label": "As large as fits",
+          "set": {
+            "fill": "true"
+          }
+        }
+      ],
+      "defaults": {
+        "fill": "false"
+      }
+    },
+    {
+      "id": "fullscreen",
+      "label": "Fullscreen",
+      "group": "Picture",
+      "help": "F11 switches it in the game too.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "fullscreen": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "fullscreen": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "fullscreen": "false"
+      }
+    },
+    {
+      "id": "vsync",
+      "label": "Vertical Sync",
+      "group": "Frame Rate",
+      "help": "Waits for the monitor, which stops tearing. Turn it off to go above the monitor's refresh rate.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "vsync": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "vsync": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "vsync": "true"
+      }
+    },
+    {
+      "id": "fps_cap",
+      "label": "FPS Cap",
+      "group": "Frame Rate",
+      "help": "The game runs at the same speed at any frame rate.",
+      "choices": [
+        {
+          "label": "No limit",
+          "set": {
+            "fps_cap": "0"
+          }
+        },
+        {
+          "label": "30",
+          "set": {
+            "fps_cap": "30"
+          }
+        },
+        {
+          "label": "60",
+          "set": {
+            "fps_cap": "60"
+          }
+        },
+        {
+          "label": "120",
+          "set": {
+            "fps_cap": "120"
+          }
+        },
+        {
+          "label": "144",
+          "set": {
+            "fps_cap": "144"
+          }
+        },
+        {
+          "label": "165",
+          "set": {
+            "fps_cap": "165"
+          }
+        },
+        {
+          "label": "240",
+          "set": {
+            "fps_cap": "240"
+          }
+        }
+      ],
+      "defaults": {
+        "fps_cap": "0"
+      }
+    },
+    {
+      "id": "show_fps",
+      "label": "Show FPS",
+      "group": "Frame Rate",
+      "help": "Shows the frame rate in the corner.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "show_fps": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "show_fps": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "show_fps": "false"
+      }
+    },
+    {
+      "id": "posterize",
+      "label": "Posterize",
+      "group": "Effects",
+      "help": "The game's filter that limits the picture to a few colours.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "posterize": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "posterize": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "posterize": "true"
+      }
+    },
+    {
+      "id": "dither",
+      "label": "Dithering",
+      "group": "Effects",
+      "help": "The dot pattern between two colours of the posterize filter.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "dither": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "dither": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "dither": "true"
+      },
+      "when": {
+        "posterize": "true"
+      }
+    },
+    {
+      "id": "vignette",
+      "label": "Fear Vignette",
+      "group": "Effects",
+      "help": "Darkens the edges when fear rises.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "vignette": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "vignette": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "vignette": "true"
+      }
+    },
+    {
+      "id": "crt",
+      "label": "TV Filter",
+      "group": "Effects",
+      "help": "The old TV look of the arcade game.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "crt": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "crt": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "crt": "true"
+      }
+    },
+    {
+      "id": "light_shafts",
+      "label": "Light Shafts",
+      "group": "Effects",
+      "help": "The beams of light at the windows.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "light_shafts": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "light_shafts": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "light_shafts": "true"
+      }
+    },
+    {
+      "id": "shadows",
+      "label": "Moonlight Shadows",
+      "group": "Effects",
+      "help": "The shadows outside the chateau.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "shadows": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "shadows": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "shadows": "true"
+      }
+    },
+    {
+      "id": "walk_with_keys",
+      "label": "Walk with the Keyboard",
+      "group": "Game",
+      "help": "Walk with WASD or the arrow keys, besides the mouse.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "walk_with_keys": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "walk_with_keys": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "walk_with_keys": "true"
+      }
+    },
+    {
+      "id": "discord",
+      "label": "Discord Status",
+      "group": "Game",
+      "help": "Shows the game and the current room on your Discord profile.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "discord": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "discord": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "discord": "true"
+      }
+    }
+  ],
+  "saves": [
+    "{data}/save/saves"
+  ],
+  "handles_discord_presence": true,
+  "exit_codes": {
+    "20": "The game data was not found. Choose the game's index.pck again on the game's page.",
+    "21": "This index.pck is from another version of the game. This build needs the one from version 0.3.5."
+  },
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "opengl": "3.3"
+      }
+    },
+    "linux": {
+      "glibc": "2.35",
+      "graphics": {
+        "opengl": "3.3"
+      }
+    }
+  }
+}

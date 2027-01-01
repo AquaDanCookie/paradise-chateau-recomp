@@ -631,7 +631,7 @@ fn game(ui: &Ui, o: &mut Opts, up: &Updater, wish: &mut Wish) {
     ui.checkbox("Pause the game while this is open", &mut o.freeze);
     ui.checkbox("Show the game on my Discord profile", &mut o.discord);
     #[cfg(target_os = "linux")]
-    {
+    if !up.managed {
         thread_local!(static DONE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
         if ui.button("Add to the app menu") {
             let t = crate::shortcut::install().map_or_else(|e| e, |_| "Added.".into());
@@ -648,6 +648,10 @@ fn game(ui: &Ui, o: &mut Opts, up: &Updater, wish: &mut Wish) {
 
     section(ui, "Updates");
     ui.text(format!("Version {}", up.version));
+    if up.managed {
+        ui.text_wrapped("RecompLauncher keeps the game up to date.");
+        return;
+    }
     ui.checkbox("Update automatically at every start", &mut o.update);
     tip(
         ui,

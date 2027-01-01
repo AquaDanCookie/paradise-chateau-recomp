@@ -8,7 +8,7 @@ fn main() {
     let home = data::home();
     let user_dir = std::env::var_os("PC_SAVE_DIR").map_or_else(|| home.join("save"), Into::into);
     let exe = std::env::current_exe().unwrap_or_default();
-    let update = update::updater(&home, exe.clone());
+    let update = update::updater(&home, exe.clone(), data::launched());
     let load = Box::new(move |p: &std::sync::atomic::AtomicU32| data::load(&home, p));
     let end = pc_runtime::app::run(pc_runtime::app::Options { load, program: generated::program(), user_dir, update });
     if matches!(end, Ok(true)) {
@@ -17,6 +17,10 @@ fn main() {
     }
     if let Err(e) = end {
         eprintln!("error: {e}");
+        if let Some((code, _)) = [data::MISSING, data::WRONG].into_iter().find(|k| k.1 == e) {
+            // The launcher shows its own message for these.
+            std::process::exit(code);
+        }
         report(&e);
         std::process::exit(1);
     }

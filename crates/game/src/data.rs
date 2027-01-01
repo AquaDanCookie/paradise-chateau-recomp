@@ -11,9 +11,16 @@ const ARCHIVE: &str = "https://web.archive.org/web/20261230id_/https://paradisec
 /// Artwork the website draws around the game. The game runs without it.
 const EXTRAS: [&str; 2] = ["border-tile.png", "border-frame.png"];
 
+/// Started by RecompLauncher, which installs updates and hands over the game data itself.
+pub fn launched() -> bool {
+    std::env::var_os("RECOMPLAUNCHER").is_some_and(|v| v == "1")
+}
 /// The user's data folder for this game, holding saves and downloaded files.
 pub fn home() -> PathBuf {
     let var = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(d) = var("RECOMPLAUNCHER_DATA") {
+        return d;
+    }
     if cfg!(windows) {
         return var("APPDATA").unwrap_or_else(|| ".".into()).join("Paradise Chateau");
     }
@@ -23,6 +30,25 @@ pub fn home() -> PathBuf {
         .join("paradise-chateau")
 }
 
+/// Why the game cannot start, with an exit code that recomplauncher.json explains to the player.
+pub const MISSING: (i32, &str) =
+    (20, "The game data was not found. Choose the game's index.pck again in RecompLauncher.");
+pub const WRONG: (i32, &str) =
+    (21, "This index.pck is from another version of the game. This build needs the one from version 0.3.5.");
+
+/// The file named with `--game`, or the index.pck inside a folder named there.
+fn given() -> Option<PathBuf> {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(a) = args.next() {
+        let p = match a.to_str().and_then(|a| a.strip_prefix("--game=")) {
+            Some(p) => PathBuf::from(p),
+            None if a == "--game" => args.next()?.into(),
+            None => continue,
+        };
+        return Some(if p.is_dir() { p.join("index.pck") } else { p });
+    }
+    None
+}
 /// Folders searched for the data: beside the program first, so an unpacked copy is portable.
 fn places(home: &Path) -> Vec<PathBuf> {
     let mut v = vec![];
@@ -96,20 +122,28 @@ fn store(path: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 pub fn load(home: &Path, progress: &AtomicU32) -> Result<Files, String> {
-    let dirs = places(home);
+    let given = given();
+    let mut dirs = places(home);
+    if let Some(d) = given.as_ref().and_then(|g| g.parent()) {
+        dirs.insert(0, d.to_path_buf());
+    }
     let find = |n: &str| dirs.iter().find_map(|d| std::fs::read(d.join(n)).ok());
     let mut pack = None;
-    for d in &dirs {
-        let Ok(b) = std::fs::read(d.join("index.pck")) else { continue };
+    let mut seen = false;
+    for f in given.into_iter().chain(dirs.iter().map(|d| d.join("index.pck"))) {
+        let Ok(b) = std::fs::read(&f) else { continue };
+        seen = true;
         if matches(&b) {
             pack = Some(b);
             break;
         }
-        eprintln!("{}: not the game data this build was made from, skipped", d.join("index.pck").display());
+        eprintln!("{}: not the game data this build was made from, skipped", f.display());
     }
     let own = dirs.last().unwrap();
     let pack = match pack {
         Some(p) => p,
+        // The launcher's rules leave downloading the game to the player.
+        None if launched() => return Err(if seen { WRONG.1 } else { MISSING.1 }.into()),
         None => {
             let file = format!("index.pck?v={}", crate::generated::PACK_VERSION);
             let mut sources = vec![format!("{SITE}{file}"), format!("{ARCHIVE}{file}"), format!("{ARCHIVE}index.pck")];

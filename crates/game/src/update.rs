@@ -19,17 +19,23 @@ struct Release {
 }
 
 /// `exe` is this program's file as it was at the start, because replacing it later changes what the system reports.
-pub fn updater(home: &Path, exe: PathBuf) -> Updater {
+pub fn updater(home: &Path, exe: PathBuf, managed: bool) -> Updater {
     let work = home.join("update");
-    let _ = std::fs::remove_dir_all(&work);
-    // Windows cannot delete a running program, so the version before this one is removed now.
-    let _ = std::fs::remove_file(old(&exe));
+    if !managed {
+        let _ = std::fs::remove_dir_all(&work);
+        // Windows cannot delete a running program, so the version before this one is removed now.
+        let _ = std::fs::remove_file(old(&exe));
+    }
     let state = Arc::new(Mutex::new(State::Idle));
     let shared = state.clone();
     Updater {
         version: env!("CARGO_PKG_VERSION"),
+        managed,
         state,
         run: Box::new(move |install| {
+            if managed {
+                return;
+            }
             let (state, work, exe) = (shared.clone(), work.clone(), exe.clone());
             {
                 let Ok(mut s) = state.lock() else { return };

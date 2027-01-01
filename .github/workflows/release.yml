@@ -59,7 +59,7 @@ jobs:
           set -euo pipefail
           name="paradise-chateau-recomp-${GITHUB_REF_NAME//\//-}-x86_64-${PLATFORM}"
           mkdir -p "release/${name}"
-          cp README.md LICENSE THIRD-PARTY-LICENSES.txt CHANGELOG.md "release/${name}/"
+          cp README.md LICENSE THIRD-PARTY-LICENSES.txt CHANGELOG.md recomplauncher.json "release/${name}/"
           if [ "$PLATFORM" = windows ]; then
             cp target/release/paradise-chateau.exe "release/${name}/"
             cd release
