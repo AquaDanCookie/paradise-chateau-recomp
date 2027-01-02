@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 pc-format = { path = "../format" }
 sha2 = "0.10"
+pc-shaders = { path = "../shaders" }
+glslang = "0.9"

@@ -3,6 +3,7 @@ use crate::gen::Program;
 use crate::names::{name, N};
 use crate::native::{self};
 use crate::object::*;
+use crate::render::gpu::Gpu;
 use crate::scene::{self, can_process, root, tree};
 #[allow(unused_imports)]
 use crate::variant::{
@@ -11,13 +12,6 @@ use crate::variant::{
 };
 use crate::variant::{Variant::*, *};
 use crate::{audio, control, err, input, menu, nav, physics3, render, resource, tween};
-use glutin::config::ConfigTemplateBuilder;
-use glutin::context::{ContextApi, ContextAttributesBuilder, GlProfile, PossiblyCurrentContext, Version};
-use glutin::display::GetGlDisplay;
-use glutin::prelude::*;
-use glutin::surface::{Surface, SwapInterval, WindowSurface};
-use glutin_winit::{DisplayBuilder, GlWindow};
-use std::num::NonZeroU32;
 #[allow(unused_imports)]
 use std::string::String;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -28,7 +22,7 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
-use winit::raw_window_handle::HasWindowHandle;
+use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowId};
 
 /// Game data. The border is the website's tile and frame art, both PNG.
@@ -707,16 +701,10 @@ fn physical(k: KeyCode) -> i64 {
 
 // Window
 
-/// Fields drop in this order: the surface has to go before its window.
-struct Gfx {
-    surface: Surface<WindowSurface>,
-    ctx: PossiblyCurrentContext,
-    window: Window,
-}
 struct App {
     program: Program,
     loading: Option<Loading>,
-    gfx: Option<Gfx>,
+    window: Option<Window>,
     last: Instant,
     acc: f64,
     script: Option<Script>,
@@ -752,13 +740,13 @@ impl App {
     /// Draws the download bar, and starts the game once the data is ready.
     fn wait(&mut self) -> Result<(), String> {
         let l = self.loading.as_mut().unwrap();
-        let g = self.gfx.as_ref().unwrap();
+        let g = self.window.as_ref().unwrap();
         match l.result.try_recv() {
             Ok(r) => {
                 let f = r?;
                 self.loading = None;
-                g.window.set_title(TITLE);
-                g.window.set_window_icon(
+                g.set_title(TITLE);
+                g.set_window_icon(
                     f.icon
                         .as_deref()
                         .and_then(|b| crate::image::png(b).ok())
@@ -790,21 +778,22 @@ impl App {
         let n = l.progress.load(Ordering::Relaxed);
         if n > 0 && n / 10 != l.shown {
             l.shown = n / 10;
-            g.window.set_title(&format!("{TITLE} - downloading game data, {}%", n / 10));
+            g.set_title(&format!("{TITLE} - downloading game data, {}%", n / 10));
         }
-        let s = g.window.inner_size();
+        let s = g.inner_size();
         render::with(|r| r.bar(s.width as i32, s.height as i32, n as f32 / 1000.0));
         std::thread::sleep(std::time::Duration::from_millis(5));
         if !scripted() {
-            g.window.pre_present_notify();
+            g.pre_present_notify();
         }
-        g.surface.swap_buffers(&g.ctx).map_err(|e| e.to_string())
+        render::with(|r| r.gpu.finish(false));
+        Ok(())
     }
     /// Where the picture sits in the window: whole-number scaling when it fits, unless the player wants it to fill
     /// the window.
     fn layout(&self) -> (i32, i32, (i32, i32, i32, i32), bool) {
         let o = menu::opts();
-        let s = self.gfx.as_ref().map_or((W as u32, H as u32).into(), |g| g.window.inner_size());
+        let s = self.window.as_ref().map_or((W as u32, H as u32).into(), |g| g.inner_size());
         let (w, h) = (s.width.max(1) as i32, s.height.max(1) as i32);
         let shape = o.shape.ratio(w as f32 / h as f32);
         let view = Vector2i::new((H as f32 * shape).round() as i32, H);
@@ -856,61 +845,40 @@ impl App {
             use winit::platform::wayland::WindowAttributesExtWayland;
             WindowAttributesExtWayland::with_name(attrs, "paradise-chateau", "paradise-chateau")
         };
-        let (win, cfg) = DisplayBuilder::new()
-            .with_window_attributes(Some(attrs))
-            .build(el, ConfigTemplateBuilder::new().with_alpha_size(0), |c| {
-                c.reduce(|a, b| if b.num_samples() < a.num_samples() { b } else { a }).expect("no OpenGL configuration")
-            })
-            .map_err(|x| format!("cannot create a window: {x}"))?;
-        let window = win.ok_or("no window")?;
+        let window = el.create_window(attrs).map_err(|x| format!("cannot create a window: {x}"))?;
         let raw = window.window_handle().map_err(|x| e(&x))?.as_raw();
-        let d = cfg.display();
-        // SAFETY: the raw handle belongs to `window`, which is stored with the surface and context and outlives neither.
-        let (ctx, surface) = unsafe {
-            let a = ContextAttributesBuilder::new()
-                .with_profile(GlProfile::Core)
-                .with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3))))
-                .build(Some(raw));
-            let c = d.create_context(&cfg, &a).map_err(|x| format!("OpenGL 3.3 is required: {x}"))?;
-            let sa = window.build_surface_attributes(Default::default()).map_err(|x| e(&x))?;
-            (c, d.create_window_surface(&cfg, &sa).map_err(|x| e(&x))?)
-        };
-        let ctx = ctx.make_current(&surface).map_err(|x| e(&x))?;
-        // A hidden Wayland window never finishes a vsynced swap, so there winit's frame callbacks set the pace instead.
+        // A hidden Wayland window never gets to show a waiting picture, so there winit's frame callbacks set the pace.
         self.paced = matches!(raw, winit::raw_window_handle::RawWindowHandle::Wayland(_));
         self.vsync = None;
-        // SAFETY: function pointers come from the context made current above.
-        let gl = unsafe { glow::Context::from_loader_function_cstr(|s| d.get_proc_address(s)) };
-        render::install(gl)?;
+        let gpu = Gpu::new(window.display_handle().map_err(|x| e(&x))?.as_raw(), raw)?;
+        render::install(gpu, self.program.shaders)?;
         self.full = menu::opts().full;
-        self.gfx = Some(Gfx { window, surface, ctx });
+        self.window = Some(window);
         self.sync();
         self.last = Instant::now();
         Ok(())
     }
     /// Remembers the window's size for the next start, in units that do not depend on the monitor's scaling.
     fn keep_size(&mut self) {
-        let Some(g) = self.gfx.as_ref().filter(|g| !scripted() && !self.full && g.window.fullscreen().is_none()) else {
+        let Some(g) = self.window.as_ref().filter(|g| !scripted() && !self.full && g.fullscreen().is_none()) else {
             return;
         };
         if crate::verbose() {
-            eprintln!("window {:?}, scale {}", g.window.inner_size(), g.window.scale_factor());
+            eprintln!("window {:?}, scale {}", g.inner_size(), g.scale_factor());
         }
         let mut o = menu::opts();
-        o.max = g.window.is_maximized();
+        o.max = g.is_maximized();
         if !o.max {
-            let s = g.window.inner_size().to_logical::<f64>(g.window.scale_factor());
+            let s = g.inner_size().to_logical::<f64>(g.scale_factor());
             o.window = (s.width.round() as u32, s.height.round() as u32);
         }
         menu::set_opts(o);
     }
     /// Applies the vertical sync setting when it changed.
     fn sync(&mut self) {
-        let on = menu::opts().vsync && !scripted();
-        if let Some(g) = self.gfx.as_ref().filter(|_| self.vsync != Some(on)) {
-            let wait = on && !self.paced;
-            let every = if wait { SwapInterval::Wait(NonZeroU32::MIN) } else { SwapInterval::DontWait };
-            let _ = g.surface.set_swap_interval(&g.ctx, every);
+        let on = menu::opts().vsync && real();
+        if self.vsync != Some(on) {
+            render::with(|r| r.set_wait(on && !self.paced));
             self.vsync = Some(on);
         }
     }
@@ -1045,38 +1013,28 @@ impl App {
             }
         }
         self.sync();
-        if let Some(f) = SNAP.with(|s| s.borrow_mut().take()) {
-            let _ = crate::image::save_png(
-                std::path::Path::new(&f),
-                w as usize,
-                h as usize,
-                &render::with(|r| r.window_pixels(w, h)).unwrap_or_default(),
-            );
-        }
-        let Some(g) = &self.gfx else { return };
+        let Some(g) = &self.window else { return };
         if let Some((w, h)) = SIZE.with(|s| s.take()) {
-            if let Some(s) = g.window.request_inner_size(winit::dpi::PhysicalSize::new(w, h)) {
-                if let (Some(w), Some(h)) = (NonZeroU32::new(s.width), NonZeroU32::new(s.height)) {
-                    g.surface.resize(&g.ctx, w, h);
-                }
-            }
+            let _ = g.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
         }
-        if !scripted() && menu::opts().vsync {
-            g.window.pre_present_notify();
+        if real() && menu::opts().vsync {
+            g.pre_present_notify();
         }
-        if let Err(e) = g.surface.swap_buffers(&g.ctx) {
-            err(&format!("swap: {e}"));
+        let snap = SNAP.with(|s| s.borrow_mut().take());
+        let seen = render::with(|r| r.gpu.finish(snap.is_some())).flatten();
+        if let Some((f, (w, h, px))) = snap.zip(seen) {
+            let _ = crate::image::save_png(std::path::Path::new(&f), w, h, &px);
         }
         let full = menu::opts().full;
         input::set_window_mode(if full { 3 } else { 0 });
         if full != self.full {
             self.full = full;
-            g.window.set_fullscreen(full.then_some(Fullscreen::Borderless(None)));
+            g.set_fullscreen(full.then_some(Fullscreen::Borderless(None)));
         }
         let c = control::cursor();
         if c != self.shape {
             self.shape = c;
-            g.window.set_cursor(match c {
+            g.set_cursor(match c {
                 1 => CursorIcon::Text,
                 2 => CursorIcon::Pointer,
                 3 => CursorIcon::Crosshair,
@@ -1102,7 +1060,7 @@ impl App {
 }
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.gfx.is_none() {
+        if self.window.is_none() {
             if let Err(e) = self.open(el) {
                 self.error = Some(e);
                 el.exit();
@@ -1114,7 +1072,8 @@ impl ApplicationHandler for App {
             m.store();
         }
         audio::close();
-        self.gfx = None;
+        render::with(|r| r.gpu.close());
+        self.window = None;
         self.clip = None;
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
@@ -1123,8 +1082,8 @@ impl ApplicationHandler for App {
             return;
         }
         el.set_control_flow(ControlFlow::Wait);
-        if let Some(g) = &self.gfx {
-            g.window.request_redraw();
+        if let Some(g) = &self.window {
+            g.request_redraw();
         }
     }
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, ev: WindowEvent) {
@@ -1145,12 +1104,7 @@ impl ApplicationHandler for App {
                     self.due.map_or(now, |d| d + each).max(now.checked_sub(each).unwrap_or(now))
                 });
             }
-            WindowEvent::Resized(s) => {
-                if let (Some(g), Some(w), Some(h)) = (&self.gfx, NonZeroU32::new(s.width), NonZeroU32::new(s.height)) {
-                    g.surface.resize(&g.ctx, w, h);
-                    self.keep_size();
-                }
-            }
+            WindowEvent::Resized(_) => self.keep_size(),
             _ if self.script.is_some() || self.loading.is_some() => {}
             ref e if self.offer(e) => {}
             WindowEvent::Focused(false) => input::release_all(),
@@ -1244,7 +1198,7 @@ pub fn run(opts: Options) -> Result<bool, String> {
     let mut a = App {
         program: opts.program,
         loading: Some(Loading { progress, result, shown: 0 }),
-        gfx: None,
+        window: None,
         last: Instant::now(),
         acc: 0.0,
         script: Script::new(),

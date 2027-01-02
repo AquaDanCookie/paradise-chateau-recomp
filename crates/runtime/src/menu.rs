@@ -1,8 +1,8 @@
 //! Display settings and the Dear ImGui menu that edits them. Every default matches the original game.
+use crate::render::gpu::{Format, Input, State as Draw, Texture};
 use crate::update::{State, Updater};
 use crate::variant::Vector2i;
 use crate::{err, render};
-use glow::HasContext;
 use imgui::{Condition, DrawCmd, DrawCmdParams, DrawIdx, DrawVert, Key, StyleColor, Ui};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -238,7 +238,7 @@ pub struct Menu {
     ctx: imgui::Context,
     base: imgui::Style,
     zoom: f32,
-    gpu: Option<Gpu>,
+    font: Option<Texture>,
     open: bool,
     closing: bool,
     saved: Opts,
@@ -246,14 +246,6 @@ pub struct Menu {
     news: Option<Instant>,
     last: Instant,
 }
-struct Gpu {
-    prog: glow::Program,
-    vao: glow::VertexArray,
-    bufs: [glow::Buffer; 2],
-    font: glow::Texture,
-    size: Option<glow::UniformLocation>,
-}
-
 impl Menu {
     pub fn new() -> Self {
         let mut ctx = imgui::Context::create();
@@ -300,7 +292,7 @@ impl Menu {
             ctx,
             base,
             zoom: 0.0,
-            gpu: None,
+            font: None,
             open: false,
             closing: false,
             saved: opts(),
@@ -426,14 +418,9 @@ impl Menu {
         }
         self.ctx.io_mut().display_size = [w as f32, h as f32];
         self.ctx.io_mut().update_delta_time(dt);
-        if self.gpu.is_none() {
+        if self.font.is_none() {
             let t = self.ctx.fonts().build_rgba32_texture();
-            self.gpu = render::with(|r| unsafe { Gpu::new(&r.gl, t.width as i32, t.height as i32, t.data) })
-                .and_then(|r| r.map_err(|e| err(&format!("menu: {e}"))).ok());
-            if self.gpu.is_none() {
-                self.open = false;
-                return wish;
-            }
+            self.font = render::with(|r| r.gpu.texture(Format::Rgba8, t.width, t.height, &[t.data]));
         }
         let fold = FOLD.with(|f| f.get());
         let mut open = self.open;
@@ -462,9 +449,9 @@ impl Menu {
         }
         self.open = open;
         let d = self.ctx.render();
-        let g = self.gpu.as_ref().unwrap();
-        // SAFETY: the context is current on this thread, and the objects were created in it.
-        render::with(|r| unsafe { g.draw(&r.gl, d, w, h) });
+        if let Some(font) = self.font {
+            render::with(|r| show(r, d, font, w, h));
+        }
         if !ui_busy(&self.ctx) {
             self.store();
         }
@@ -684,95 +671,30 @@ fn game(ui: &Ui, o: &mut Opts, up: &Updater, wish: &mut Wish) {
     ui.text_wrapped(text);
 }
 
-const VERT: &str = "#version 330 core
-layout(location=0) in vec2 p; layout(location=1) in vec2 t; layout(location=2) in vec4 c;
-uniform vec2 size; out vec2 uv; out vec4 col;
-void main() { uv = t; col = c; gl_Position = vec4(p.x / size.x * 2.0 - 1.0, 1.0 - p.y / size.y * 2.0, 0.0, 1.0); }";
-const FRAG: &str = "#version 330 core
-in vec2 uv; in vec4 col; out vec4 o; uniform sampler2D t;
-void main() { o = col * texture(t, uv); }";
-
-impl Gpu {
-    unsafe fn new(gl: &glow::Context, w: i32, h: i32, px: &[u8]) -> Result<Self, String> {
-        let prog = gl.create_program()?;
-        for (k, s) in [(glow::VERTEX_SHADER, VERT), (glow::FRAGMENT_SHADER, FRAG)] {
-            let sh = gl.create_shader(k)?;
-            gl.shader_source(sh, s);
-            gl.compile_shader(sh);
-            if !gl.get_shader_compile_status(sh) {
-                return Err(gl.get_shader_info_log(sh));
-            }
-            gl.attach_shader(prog, sh);
-        }
-        gl.link_program(prog);
-        let (vao, bufs) = (gl.create_vertex_array()?, [gl.create_buffer()?, gl.create_buffer()?]);
-        gl.bind_vertex_array(Some(vao));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(bufs[0]));
-        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(bufs[1]));
-        for i in 0..3 {
-            gl.enable_vertex_attrib_array(i);
-        }
-        gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 20, 0);
-        gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, 20, 8);
-        gl.vertex_attrib_pointer_f32(2, 4, glow::UNSIGNED_BYTE, true, 20, 16);
-        let font = gl.create_texture()?;
-        gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(font));
-        let data = glow::PixelUnpackData::Slice(Some(px));
-        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w, h, 0, glow::RGBA, glow::UNSIGNED_BYTE, data);
-        for (k, v) in [
-            (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
-            (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
-            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
-            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
-        ] {
-            gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
-        }
-        Ok(Self { prog, vao, bufs, font, size: gl.get_uniform_location(prog, "size") })
+/// Draws what the menu laid out over the window.
+fn show(r: &render::Renderer, d: &imgui::DrawData, font: Texture, w: i32, h: i32) {
+    fn raw<T>(v: &[T]) -> &[u8] {
+        // SAFETY: used only with imgui's vertices and indices, plain repr(C) data without padding.
+        unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
     }
-    unsafe fn draw(&self, gl: &glow::Context, d: &imgui::DrawData, w: i32, h: i32) {
-        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        gl.viewport(0, 0, w, h);
-        gl.disable(glow::DEPTH_TEST);
-        gl.disable(glow::CULL_FACE);
-        gl.disable(glow::STENCIL_TEST);
-        gl.enable(glow::SCISSOR_TEST);
-        gl.enable(glow::BLEND);
-        gl.blend_equation(glow::FUNC_ADD);
-        gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-        gl.use_program(Some(self.prog));
-        gl.uniform_2_f32(self.size.as_ref(), w as f32, h as f32);
-        gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(self.font));
-        gl.bind_sampler(0, None);
-        gl.bind_vertex_array(Some(self.vao));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.bufs[0]));
-        for l in d.draw_lists() {
-            let (v, i) = (l.vtx_buffer(), l.idx_buffer());
-            // SAFETY: both are plain repr(C) data without padding.
-            let raw = std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val::<[DrawVert]>(v));
-            let idx = std::slice::from_raw_parts(i.as_ptr() as *const u8, std::mem::size_of_val::<[DrawIdx]>(i));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, raw, glow::STREAM_DRAW);
-            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, idx, glow::STREAM_DRAW);
-            for c in l.commands() {
-                let DrawCmd::Elements { count, cmd_params: DrawCmdParams { clip_rect: r, vtx_offset, idx_offset, .. } } =
-                    c
-                else {
-                    continue;
-                };
-                gl.scissor(r[0] as i32, h - r[3] as i32, (r[2] - r[0]).max(0.0) as i32, (r[3] - r[1]).max(0.0) as i32);
-                gl.draw_elements_base_vertex(
-                    glow::TRIANGLES,
-                    count as i32,
-                    glow::UNSIGNED_SHORT,
-                    idx_offset as i32 * 2,
-                    vtx_offset as i32,
-                );
-            }
+    let g = &r.gpu;
+    let size = [w as f32, h as f32];
+    g.textures(&[(font, 0)]);
+    for l in d.draw_lists() {
+        let (v, i) = (g.stream(&[raw::<DrawVert>(l.vtx_buffer())]), g.stream(&[raw::<DrawIdx>(l.idx_buffer())]));
+        for c in l.commands() {
+            let DrawCmd::Elements { count, cmd_params: DrawCmdParams { clip_rect: c, vtx_offset, idx_offset, .. } } = c
+            else {
+                continue;
+            };
+            let (x, y) = (c[0] as i32, c[1] as i32);
+            g.scissor(Some([x, y, (c[2] as i32 - x).max(0), (c[3] as i32 - y).max(0)]));
+            let part = (idx_offset as u32, count as u32, vtx_offset as i32);
+            let state = Draw { input: Input::Menu, ..Draw::FLAT };
+            g.draw_stream((&*r.menu, state, raw(&size)), v, (i, true), part);
         }
-        gl.disable(glow::SCISSOR_TEST);
-        gl.disable(glow::BLEND);
     }
+    g.scissor(None);
 }
 
 #[cfg(test)]

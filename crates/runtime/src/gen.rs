@@ -21,6 +21,8 @@ pub struct Program {
     pub names: &'static [&'static str],
     pub strings: &'static [&'static str],
     pub autoloads: &'static [(&'static str, &'static str)],
+    /// Compiled shaders by the key of their source.
+    pub shaders: crate::render::shader::Compiled,
     pub statics: usize,
     pub init_statics: fn(),
 }

@@ -1,10 +1,11 @@
-//! Translates the game's compiled scripts into a Rust module tree.
+//! Translates the game's compiled scripts into a Rust module tree and its shaders into SPIR-V.
 //!
 //! Usage: pc-recompiler <index.pck> <output directory>
 mod api;
 mod ast;
 mod gen;
 mod parser;
+mod spirv;
 mod world;
 
 use sha2::{Digest, Sha256};
@@ -28,6 +29,8 @@ fn run() -> Result<(), String> {
     // The program only accepts the exact pack its code came from.
     let m = files.iter_mut().find(|f| f.0 == "mod.rs").ok_or("no module root")?;
     m.1 += &format!("\npub const PACK_VERSION: &str = {version:?};\npub const PACK_SIZE: u64 = {size};\npub const PACK_SHA256: &str = {hash:?};\n");
+    let (shaders, table) = spirv::build(&pack)?;
+    m.1 += &table;
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     for (name, text) in &files {
         let p = Path::new(&out).join(name);
@@ -35,6 +38,19 @@ fn run() -> Result<(), String> {
             std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))?;
         }
     }
+    for e in std::fs::read_dir(&out).map_err(|e| e.to_string())?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".spv") && !shaders.iter().any(|s| s.0 == name) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    for (name, code) in &shaders {
+        let p = Path::new(&out).join(name);
+        if std::fs::read(&p).ok().as_ref() != Some(code) {
+            std::fs::write(&p, code).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+    }
+    println!("{} shaders -> SPIR-V", shaders.len() / 2);
     println!(
         "{} script classes -> {} lines of Rust in {out}",
         world.classes.len(),

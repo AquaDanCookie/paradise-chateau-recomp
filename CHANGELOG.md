@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.3.0] (2027-01-02)
+
+### Changed
+
+- The game now draws with Vulkan instead of OpenGL and needs a graphics driver
+  with Vulkan support. The picture stays the same: across all 23 rooms, about 1
+  pixel in 34,000 differs from 1.2.0 on an RTX 3060
+- Higher frame rates without a cap. On an RTX 3060 the front yard went from 228
+  to over 270 FPS at 2560x1440, and from 489 to 697 FPS at 640x480
+- The game's shaders are compiled when the program is built, so your driver no
+  longer has to translate them from text
+
 ## [1.2.0] (2027-01-01)
 
 ### Added

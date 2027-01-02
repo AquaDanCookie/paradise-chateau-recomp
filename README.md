@@ -72,8 +72,8 @@ cd paradise-chateau-recomp-*-linux
 ./paradise-chateau
 ```
 
-You need a graphics driver with OpenGL 3.3 and ALSA (`libasound.so.2`), which
-desktop distributions normally include.
+You need a graphics driver with Vulkan support and ALSA (`libasound.so.2`),
+which desktop distributions normally include.
 
 ### Windows
 
@@ -82,7 +82,7 @@ desktop distributions normally include.
 
 The program is not signed, so SmartScreen may ask before the first start.
 Choose **More info**, then **Run anyway**. You need a graphics driver with
-OpenGL 3.3.
+Vulkan support.
 
 ### RecompLauncher
 
@@ -137,15 +137,19 @@ The program is then at `target/release/paradise-chateau`.
 | Folder | Contents |
 | --- | --- |
 | `crates/format` | Readers for the pack file, binary scenes and resources, and compiled GDScript |
-| `crates/recompiler` | Turns the 256 script classes in the pack into about 60,000 lines of Rust |
-| `crates/runtime` | Scenes, physics, navigation, animation, interface, text, OpenGL renderer, audio and video |
+| `crates/shaders` | Translates the game's shaders to GLSL for Vulkan |
+| `crates/recompiler` | Turns the 256 script classes in the pack into about 60,000 lines of Rust, and the shaders into SPIR-V |
+| `crates/runtime` | Scenes, physics, navigation, animation, interface, text, Vulkan renderer, audio and video |
 | `crates/game` | The program itself: finds or downloads the data, starts the game and installs updates |
 | `tools` | Scripts that produced the engine class tables and the licence list |
 
 The runtime was checked against the original game running in Godot 4.7.1, by
 driving both with the same input and comparing screenshots, positions and text
 in all 23 rooms. With both running frame by frame on the same software
-renderer, about 1 pixel in 14,000 differs.
+renderer, about 1 pixel in 14,000 differs. That count comes from the OpenGL
+renderer used until version 1.2.0. The Vulkan one was then compared with it in
+the same rooms: about 1 pixel in 34,000 differs on an RTX 3060, and 1 in 19,000
+on a software renderer.
 
 ## Known limitations
 

@@ -486,13 +486,13 @@
     "windows": {
       "version": "10",
       "graphics": {
-        "opengl": "3.3"
+        "vulkan": "1.0"
       }
     },
     "linux": {
       "glibc": "2.35",
       "graphics": {
-        "opengl": "3.3"
+        "vulkan": "1.0"
       }
     }
   }

@@ -1295,6 +1295,6 @@ pub fn generate(w: &World) -> Vec<(String, String)> {
     let names: String = t.names.iter().map(|s| format!("{s:?},\n")).collect();
     let strs: String = t.strs.iter().map(|s| format!("{s:?},\n")).collect();
     out.push(("mod.rs".into(), format!(
-        "#![allow(warnings)]\nuse pc_runtime::gen::*;\n\n{mods}\npub fn program() -> Program {{ Program {{ scripts: vec![{defs}], names: NAMES, strings: STRINGS, autoloads: &[{autoloads}], statics: {}, init_statics }} }}\n\nfn init_statics() {{\n{statics}}}\n\nstatic NAMES: &[&str] = &[\n{names}];\nstatic STRINGS: &[&str] = &[\n{strs}];\n", w.nstatics)));
+        "#![allow(warnings)]\nuse pc_runtime::gen::*;\n\n{mods}\npub fn program() -> Program {{ Program {{ scripts: vec![{defs}], names: NAMES, strings: STRINGS, shaders: SHADERS, autoloads: &[{autoloads}], statics: {}, init_statics }} }}\n\nfn init_statics() {{\n{statics}}}\n\nstatic NAMES: &[&str] = &[\n{names}];\nstatic STRINGS: &[&str] = &[\n{strs}];\n", w.nstatics)));
     out
 }

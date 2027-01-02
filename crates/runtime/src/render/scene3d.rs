@@ -1,4 +1,5 @@
 //! 3D pass: instance collection, lights, sorting and materials.
+use super::gpu::{Buffer, Cull, Mesh, Slice, COMPARE};
 use super::*;
 use crate::camera::{camera_xf, projection, world_of};
 use crate::mesh::{self, Surf};
@@ -7,11 +8,10 @@ use crate::physics2;
 use std::hash::{Hash, Hasher};
 
 struct Geo {
-    vao: glow::VertexArray,
-    bufs: Vec<glow::Buffer>,
+    mesh: Mesh,
     count: i32,
     lines: bool,
-    /// Dropped detail size, index count and byte offset of each simplified version.
+    /// Dropped detail size, index count and first index of each simplified version.
     lods: Rc<Vec<(f32, i32, i32)>>,
 }
 struct GpuMesh {
@@ -21,20 +21,18 @@ struct GpuMesh {
 }
 pub struct Scene {
     meshes: RefCell<FxHashMap<u64, GpuMesh>>,
-    insts: RefCell<FxHashMap<u64, (glow::Buffer, u32, u64)>>,
-    quad: glow::VertexArray,
-    quad_buf: glow::Buffer,
-    shadow: (glow::Framebuffer, Texture),
-    empty: glow::VertexArray,
+    insts: RefCell<FxHashMap<u64, (Buffer, u32, u64)>>,
+    shadow: Target,
+    /// Bound in place of the shadow map while that is being drawn.
+    no_shadow: Target,
+    /// The sprites of this frame and how many vertices they have.
+    quads: Cell<Option<(Slice, u32)>>,
     picks: RefCell<FxHashMap<u64, Pick>>,
     looks: RefCell<FxHashMap<u64, Rc<Look>>>,
-    /// Number of the current run of draws, and what the last draw left set.
+    /// Number of the current run of draws, and the material whose textures are bound.
     pass: Cell<u64>,
-    state: Cell<(u64, bool, bool)>,
     bound: Cell<u64>,
-    program: Cell<Option<glow::Program>>,
-    mesh: Cell<Option<glow::VertexArray>>,
-    lods: RefCell<FxHashMap<glow::VertexArray, Rc<Vec<(f32, i32, i32)>>>>,
+    lods: RefCell<FxHashMap<Mesh, Rc<Vec<(f32, i32, i32)>>>>,
 }
 /// The lights an object is drawn with. `near` is every light whose bounds overlap the object's.
 struct Pick {
@@ -46,8 +44,8 @@ const SHADOW: i32 = 4096;
 
 #[derive(Clone, Copy)]
 enum Shape {
-    Mesh(glow::VertexArray, i32, bool, i32),
-    Many(glow::VertexArray, i32, i32),
+    Mesh(Mesh, i32, bool, i32),
+    Many(Mesh, i32, Buffer, i32),
     Quad([f32; 8]),
 }
 struct Draw {
@@ -65,7 +63,7 @@ struct Draw {
     lit: Option<Rc<Vec<u64>>>,
     look: OnceCell<Rc<Look>>,
     /// First vertex of a sprite in this frame's buffer.
-    quad: i32,
+    quad: u32,
 }
 #[derive(Clone)]
 struct Sprite {
@@ -114,59 +112,27 @@ struct Light {
 }
 
 impl Scene {
-    pub unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
-        let quad = gl.create_vertex_array()?;
-        let quad_buf = gl.create_buffer()?;
-        gl.bind_vertex_array(Some(quad));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(quad_buf));
-        gl.enable_vertex_attrib_array(0);
-        gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 20, 0);
-        gl.enable_vertex_attrib_array(4);
-        gl.vertex_attrib_pointer_f32(4, 2, glow::FLOAT, false, 20, 12);
-        let (f, t) = (gl.create_framebuffer()?, gl.create_texture()?);
-        gl.bind_texture(glow::TEXTURE_2D, Some(t));
-        gl.tex_image_2d(
-            glow::TEXTURE_2D,
-            0,
-            glow::DEPTH_COMPONENT16 as i32,
-            SHADOW,
-            SHADOW,
-            0,
-            glow::DEPTH_COMPONENT,
-            glow::UNSIGNED_INT,
-            glow::PixelUnpackData::Slice(None),
-        );
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(f));
-        gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::TEXTURE_2D, Some(t), 0);
-        gl.draw_buffer(glow::NONE);
-        Ok(Self {
+    pub fn new(g: &Gpu) -> Self {
+        Self {
+            shadow: g.shadow_target(SHADOW),
+            no_shadow: g.shadow_target(1),
+            quads: Cell::new(None),
             meshes: Default::default(),
             insts: Default::default(),
-            quad,
-            quad_buf,
-            shadow: (f, t),
-            empty: gl.create_vertex_array()?,
             picks: Default::default(),
             looks: Default::default(),
             pass: Cell::new(0),
-            state: Default::default(),
             bound: Cell::new(0),
-            program: Cell::new(None),
-            mesh: Cell::new(None),
             lods: Default::default(),
-        })
+        }
     }
-    pub unsafe fn purge(&self, gl: &glow::Context, f: u64) {
+    pub fn purge(&self, g: &Gpu, f: u64) {
         self.meshes.borrow_mut().retain(|_, m| {
             let k = m.used + 1800 > f;
             if !k {
-                for g in &m.geo {
-                    self.lods.borrow_mut().remove(&g.vao);
-                    gl.delete_vertex_array(g.vao);
-                    for b in &g.bufs {
-                        gl.delete_buffer(*b);
-                    }
+                for x in &m.geo {
+                    self.lods.borrow_mut().remove(&x.mesh);
+                    g.drop_mesh(x.mesh);
                 }
             }
             k
@@ -175,7 +141,7 @@ impl Scene {
         self.insts.borrow_mut().retain(|_, m| {
             let k = m.2 + 1800 > f;
             if !k {
-                gl.delete_buffer(m.0);
+                g.drop_buffer(m.0);
             }
             k
         });
@@ -183,69 +149,54 @@ impl Scene {
 }
 
 impl Renderer {
-    unsafe fn geo(&self, s: &Surf) -> Geo {
-        let gl = &self.gl;
-        let vao = gl.create_vertex_array().unwrap();
-        gl.bind_vertex_array(Some(vao));
-        let mut bufs = vec![];
-        let mut attr = |i: u32, n: i32, d: &[u8]| {
-            let b = gl.create_buffer().unwrap();
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(b));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, d, glow::STATIC_DRAW);
-            gl.enable_vertex_attrib_array(i);
-            gl.vertex_attrib_pointer_f32(i, n, glow::FLOAT, false, 0, 0);
-            bufs.push(b);
-        };
+    fn geo(&self, s: &Surf) -> Geo {
         let n = s.pos.len();
-        attr(0, 3, bytes(&s.pos));
-        if s.nrm.len() == n {
-            attr(1, 3, bytes(&s.nrm));
+        let (nrm, tan, col, uv) = ([0.0, 0.0, 1.0f32], [1.0, 0.0, 0.0, 1.0f32], [1.0f32; 4], [0.0f32; 2]);
+        // What a mesh leaves out is filled in, so that all of them have the same layout.
+        fn full<'a>(own: &'a [u8], have: usize, n: usize, other: &[f32]) -> std::borrow::Cow<'a, [u8]> {
+            if have == n {
+                own.into()
+            } else {
+                bytes(other).repeat(n).into()
+            }
         }
-        if s.tan.len() == n {
-            attr(2, 4, bytes(&s.tan));
-        }
-        if s.col.len() == n {
-            attr(3, 4, bytes(&s.col));
-        }
-        if s.uv.len() == n {
-            attr(4, 2, bytes(&s.uv));
-        }
-        if s.uv2.len() == n {
-            attr(5, 2, bytes(&s.uv2));
-        }
-        let b = gl.create_buffer().unwrap();
-        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(b));
         let (mut all, mut lods) = (s.idx.clone(), vec![]);
         for (size, idx) in &s.lods {
-            lods.push((*size, idx.len() as i32, all.len() as i32 * 4));
+            lods.push((*size, idx.len() as i32, all.len() as i32));
             all.extend(idx);
         }
-        gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes(&all), glow::STATIC_DRAW);
-        bufs.push(b);
-        Geo { vao, bufs, count: s.idx.len() as i32, lines: s.lines, lods: Rc::new(lods) }
+        let mesh = self.gpu.mesh(
+            [
+                bytes(&s.pos),
+                &full(bytes(&s.nrm), s.nrm.len(), n, &nrm),
+                &full(bytes(&s.tan), s.tan.len(), n, &tan),
+                &full(bytes(&s.col), s.col.len(), n, &col),
+                &full(bytes(&s.uv), s.uv.len(), n, &uv),
+                &full(bytes(&s.uv2), s.uv2.len(), n, &uv),
+            ],
+            bytes(&all),
+        );
+        Geo { mesh, count: s.idx.len() as i32, lines: s.lines, lods: Rc::new(lods) }
     }
-    unsafe fn gpu(&self, id: u64, version: u32, surfs: &[Surf]) -> Vec<(glow::VertexArray, i32, bool)> {
+    fn meshes(&self, id: u64, version: u32, surfs: &[Surf]) -> Vec<(Mesh, i32, bool)> {
         let mut m = self.scene.meshes.borrow_mut();
         let e = m.entry(id).or_insert_with(|| GpuMesh { version: version.wrapping_sub(1), geo: vec![], used: 0 });
         if e.version != version {
             for g in e.geo.drain(..) {
-                self.scene.lods.borrow_mut().remove(&g.vao);
-                self.gl.delete_vertex_array(g.vao);
-                for b in g.bufs {
-                    self.gl.delete_buffer(b);
-                }
+                self.scene.lods.borrow_mut().remove(&g.mesh);
+                self.gpu.drop_mesh(g.mesh);
             }
             e.geo = surfs.iter().map(|s| self.geo(s)).collect();
             for g in e.geo.iter().filter(|g| !g.lods.is_empty()) {
-                self.scene.lods.borrow_mut().insert(g.vao, g.lods.clone());
+                self.scene.lods.borrow_mut().insert(g.mesh, g.lods.clone());
             }
             e.version = version;
         }
         e.used = self.frame.get();
-        e.geo.iter().map(|g| (g.vao, g.count, g.lines)).collect()
+        e.geo.iter().map(|g| (g.mesh, g.count, g.lines)).collect()
     }
 
-    unsafe fn gather(
+    fn gather(
         &self,
         o: &Obj,
         cam: &Transform3D,
@@ -300,7 +251,7 @@ impl Renderer {
         }
     }
     /// Queues everything one node draws. Returns its bounds when they differ from what it draws.
-    unsafe fn instance(&self, o: &Obj, out: &mut Vec<Draw>) -> Option<Aabb> {
+    fn instance(&self, o: &Obj, out: &mut Vec<Draw>) -> Option<Aabb> {
         let xf = gx(o);
         let over = o.po(N::material_override);
         let shadow = o.pi(N::cast_shadow) != 0;
@@ -339,7 +290,7 @@ impl Renderer {
                 let Some(m) = o.po(N::mesh) else { return None };
                 let s = mesh::surfaces(&m);
                 whole = s.iter().map(|s| s.aabb()).reduce(|a, b| a.merge(b));
-                for (i, (g, s)) in self.gpu(m.id, m.version.get(), &s).into_iter().zip(s.iter()).enumerate() {
+                for (i, (g, s)) in self.meshes(m.id, m.version.get(), &s).into_iter().zip(s.iter()).enumerate() {
                     let mat = over
                         .clone()
                         .or_else(|| {
@@ -358,12 +309,9 @@ impl Renderer {
                 if n == 0 {
                     return None;
                 }
-                let gl = &self.gl;
                 let mut ib = self.scene.insts.borrow_mut();
-                let e = ib
-                    .entry(mm.id)
-                    .or_insert_with(|| (gl.create_buffer().unwrap(), mm.version.get().wrapping_sub(1), 0));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(e.0));
+                let old = mm.version.get().wrapping_sub(1);
+                let e = ib.entry(mm.id).or_insert_with(|| (self.gpu.buffer(&[]), old, 0));
                 if e.1 != mm.version.get() {
                     let (x, c, u) = (d.xf.borrow(), d.col.borrow(), d.data.borrow());
                     let mut v: Vec<f32> = Vec::with_capacity(n * 24);
@@ -372,7 +320,8 @@ impl Renderer {
                         v.extend(if mm.pb(N::use_colors) { c[i].arr() } else { [1.0; 4] });
                         v.extend(u[i].arr());
                     }
-                    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&v), glow::DYNAMIC_DRAW);
+                    self.gpu.drop_buffer(e.0);
+                    e.0 = self.gpu.buffer(bytes(&v));
                     e.1 = mm.version.get();
                 }
                 e.2 = self.frame.get();
@@ -383,16 +332,9 @@ impl Renderer {
                     let b = xf.mul(t).xform_aabb(mb);
                     bb = Some(bb.map_or(b, |a| a.merge(b)));
                 }
-                for (g, s) in self.gpu(mm.id | 1 << 62, m.version.get(), &s).into_iter().zip(s.iter()) {
-                    gl.bind_vertex_array(Some(g.0));
-                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(e.0));
-                    for i in 0..6 {
-                        gl.enable_vertex_attrib_array(6 + i);
-                        gl.vertex_attrib_pointer_f32(6 + i, 4, glow::FLOAT, false, 96, i as i32 * 16);
-                        gl.vertex_attrib_divisor(6 + i, 1);
-                    }
+                for (g, s) in self.meshes(mm.id | 1 << 62, m.version.get(), &s).into_iter().zip(s.iter()) {
                     add(
-                        Shape::Many(g.0, g.1, n as i32),
+                        Shape::Many(g.0, g.1, e.0, n as i32),
                         over.clone().or_else(|| s.mat.clone()),
                         None,
                         xf,
@@ -505,7 +447,7 @@ impl Renderer {
                 }
                 let Some(m) = o.po(N::mesh) else { return None };
                 let s = mesh::surfaces(&m);
-                let g = self.gpu(m.id, m.version.get(), &s);
+                let g = self.meshes(m.id, m.version.get(), &s);
                 for p in o.ext::<physics2::Emitter>().list.borrow().iter().filter(|p| p.alive) {
                     let t = Transform3D::new(
                         Basis::from_axis_angle(Vector3::new(0.0, 0.0, 1.0), p.ang).scaled_local(Vector3::splat(p.size)),
@@ -527,7 +469,7 @@ impl Renderer {
             _ if o.is(N::CSGShape3D) && mesh::csg_root(o) => {
                 let s = mesh::csg(o);
                 whole = s.iter().map(|s| s.aabb()).reduce(|a, b| a.merge(b));
-                for (g, s) in self.gpu(o.id, o.version.get(), &s).into_iter().zip(s.iter()) {
+                for (g, s) in self.meshes(o.id, o.version.get(), &s).into_iter().zip(s.iter()) {
                     add(
                         Shape::Mesh(g.0, g.1, g.2, 0),
                         over.clone().or_else(|| s.mat.clone()),
@@ -552,8 +494,8 @@ impl Renderer {
         })
     }
 
-    pub(super) unsafe fn world(&self, cam: &Obj, v: &Obj, t: &Target) {
-        let gl = &self.gl;
+    pub(super) fn world(&self, cam: &Obj, v: &Obj, t: &Target, clear: [f32; 4]) {
+        let g = &self.gpu;
         let cx = camera_xf(cam);
         let (mut draws, mut lights, mut env, mut bounds) = (vec![], vec![], None, vec![]);
         self.gather(&world_of(v), &cx, cam.pi(N::cull_mask), &mut draws, &mut lights, &mut env, &mut bounds);
@@ -582,12 +524,14 @@ impl Renderer {
         let mut quads: Vec<f32> = vec![];
         for d in &mut draws {
             if let Shape::Quad([x0, y0, x1, y1, u0, v0, u1, v1]) = d.shape {
-                d.quad = quads.len() as i32 / 5;
+                d.quad = quads.len() as u32 / 5;
                 quads.extend([x0, y1, 0.0, u0, v0, x1, y1, 0.0, u1, v0, x0, y0, 0.0, u0, v1, x1, y0, 0.0, u1, v1]);
             }
         }
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.scene.quad_buf));
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&quads), glow::STREAM_DRAW);
+        self.scene.quads.set(None);
+        if !quads.is_empty() {
+            self.scene.quads.set(Some(self.sprites(&quads)));
+        }
         let env = cam.po(N::environment).or(env);
         let view = cx.affine_inverse();
         let mut proj = projection(cam, Vector2::new(t.w as f32, t.h as f32));
@@ -623,14 +567,14 @@ impl Renderer {
             depth_only: false,
             solid_parts: false,
         };
-        if let Some(e) = &env {
-            if e.pi(N::background_mode) == 2 {
-                self.sky(e, &f);
-            } else if e.pi(N::background_mode) == 1 {
-                let c = e.p(N::background_color).color();
-                gl.clear_color(c.r, c.g, c.b, 1.0);
-                gl.clear(glow::COLOR_BUFFER_BIT);
-            }
+        let mut clear = clear;
+        if let Some(e) = env.as_ref().filter(|e| e.pi(N::background_mode) == 1) {
+            let c = e.p(N::background_color).color();
+            clear = [c.r, c.g, c.b, 1.0];
+        }
+        g.begin(t, Some(clear));
+        if let Some(e) = env.as_ref().filter(|e| e.pi(N::background_mode) == 2) {
+            self.sky(e, &f);
         }
         draws.retain(|d| inside(&d.bb));
         let (mut solid, mut clear): (Vec<Draw>, Vec<Draw>) = draws.into_iter().partition(|d| !self.look(d).clear);
@@ -638,17 +582,13 @@ impl Renderer {
         let layer = |d: &Draw| ((d.depth * 16.0 / reach) as i32).clamp(0, 15);
         solid.sort_by(|a, b| a.priority.cmp(&b.priority).then(layer(a).cmp(&layer(b))));
         clear.sort_by(|a, b| a.priority.cmp(&b.priority).then(b.depth.total_cmp(&a.depth)));
-        gl.enable(glow::DEPTH_TEST);
-        gl.depth_func(glow::GEQUAL);
         // The depth buffer is filled first, as in the engine, so hidden surfaces cost nothing later. Grass takes part
         // with its solid pixels.
         f.solid_parts = true;
         self.begin_pass();
-        gl.color_mask(false, false, false, false);
         for d in solid.iter().chain(&clear) {
             self.draw(d, &f, &lights, sun);
         }
-        gl.color_mask(true, true, true, true);
         f.solid_parts = false;
         self.begin_pass();
         for d in &solid {
@@ -660,14 +600,21 @@ impl Renderer {
         for d in &clear {
             self.draw(d, &f, &lights, sun);
         }
-        gl.disable(glow::STENCIL_TEST);
-        gl.depth_mask(true);
-        gl.enable(glow::BLEND);
+    }
+    /// Writes the corners of all sprites the way meshes store theirs.
+    fn sprites(&self, v: &[f32]) -> (Slice, u32) {
+        let n = v.len() / 5;
+        let pos: Vec<f32> = v.chunks_exact(5).flat_map(|c| [c[0], c[1], c[2]]).collect();
+        let uv: Vec<f32> = v.chunks_exact(5).flat_map(|c| [c[3], c[4]]).collect();
+        let (nrm, tan) = ([0.0, 0.0, 1.0f32].repeat(n), [1.0, 0.0, 0.0, 1.0f32].repeat(n));
+        let (col, uv2) = (vec![1.0f32; n * 4], vec![0.0f32; n * 2]);
+        let all = [bytes(&pos), bytes(&nrm), bytes(&tan), bytes(&col), bytes(&uv), bytes(&uv2)];
+        (self.gpu.stream(&all), n as u32)
     }
     /// Draws the light's depth map: up to four slices of the view, each in its own part of the map. The numbers
     /// follow the engine's cascaded shadows, because they decide where every shadow edge falls.
-    unsafe fn cast(&self, l: &Light, cam: &Obj, cx: &Transform3D, t: &Target, draws: &[Draw], lights: &[Light]) -> Sun {
-        let gl = &self.gl;
+    fn cast(&self, l: &Light, cam: &Obj, cx: &Transform3D, t: &Target, draws: &[Draw], lights: &[Light]) -> Sun {
+        let g = &self.gpu;
         let o = &l.node;
         let basis = gx(o).basis.orthonormalized();
         let flat = cam.pi(N::projection) != 0;
@@ -695,11 +642,7 @@ impl Renderer {
         let pancake = o.pf(N::directional_shadow_pancake_size);
         let (x, y, z) = (basis.col(0).normalized(), basis.col(1).normalized(), basis.col(2).normalized());
         let mut sun = Sun { mat: [Mat4::IDENTITY; 4], bias: [0.0; 4], split: [far; 4], n: n as i32, fade: [0.0; 2] };
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.scene.shadow.0));
-        gl.enable(glow::DEPTH_TEST);
-        gl.depth_mask(true);
-        gl.depth_func(glow::GREATER);
-        gl.clear(glow::DEPTH_BUFFER_BIT);
+        g.begin(&self.scene.shadow, Some([0.0; 4]));
         let inv = cx.affine_inverse();
         let mut order: Vec<&Draw> = draws.iter().filter(|d| d.shadow).collect();
         order.sort_by_cached_key(|d| self.look(d).key);
@@ -731,7 +674,7 @@ impl Renderer {
                 proj.0[c * 4 + 2] = -proj.0[c * 4 + 2];
             }
             let (px, py) = if n == 4 { ((i & 1) as i32 * w, (i >> 1) as i32 * h) } else { (0, i as i32 * h) };
-            gl.viewport(px, py, w, h);
+            g.viewport(px, py, w, h);
             let view = at.affine_inverse();
             let f = Frame {
                 view,
@@ -765,8 +708,6 @@ impl Renderer {
             sun.split[i] = edges[i + 1];
         }
         sun.fade = [-sun.split[3] * o.pf(N::directional_shadow_fade_start).min(0.999), -sun.split[3]];
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.fbo));
-        gl.viewport(0, 0, t.w, t.h);
         sun
     }
     fn shader_of(&self, d: &Draw) -> Option<Rc<Program>> {
@@ -800,86 +741,65 @@ impl Renderer {
         }
         d.sprite.as_ref().is_some_and(|s| s.node.pi(N::alpha_cut) == 0 || s.node.pb(N::no_depth_test))
     }
-    unsafe fn sky(&self, e: &Obj, f: &Frame) {
-        let gl = &self.gl;
+    fn sky(&self, e: &Obj, f: &Frame) {
         let Some(m) = e.po(N::sky).and_then(|s| s.po(N::sky_material)).filter(|m| m.is(N::ShaderMaterial)) else {
             return;
         };
         let Some(p) = m.po(N::shader).and_then(|s| self.program(&s)) else { return };
-        gl.use_program(Some(p.id));
-        gl.disable(glow::DEPTH_TEST);
-        gl.disable(glow::BLEND);
-        gl.disable(glow::CULL_FACE);
-        gl.uniform_1_f32(p.loc(gl, "TIME").as_ref(), tree().time.get() as f32);
-        gl.uniform_2_f32(p.loc(gl, "u_view_size").as_ref(), f.size.0, f.size.1);
-        gl.uniform_matrix_4_f32_slice(p.loc(gl, "u_inv_view").as_ref(), false, &f.inv.to_gl());
-        gl.uniform_matrix_4_f32_slice(p.loc(gl, "u_inv_proj").as_ref(), false, &f.proj.inverse().0);
-        gl.uniform_1_f32(p.loc(gl, "u_energy").as_ref(), e.pf(N::background_energy_multiplier));
+        p.f("TIME", &[tree().time.get() as f32]);
+        p.f("u_view_size", &[f.size.0, f.size.1]);
+        p.f("u_inv_view", &f.inv.to_gl());
+        p.f("u_inv_proj", &f.proj.inverse().0);
+        p.f("u_energy", &[e.pf(N::background_energy_multiplier)]);
         self.tone(&p, Some(e));
-        self.params(&p, &m, 0);
-        gl.bind_vertex_array(Some(self.scene.empty));
-        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        let mut bound = vec![];
+        self.params(&p, &m, &mut bound);
+        if !bound.is_empty() {
+            self.gpu.textures(&bound);
+        }
+        self.gpu.draw(&p, State { input: Input::None, blend: Blend::Off, ..State::FLAT }, &[], 3);
     }
-    unsafe fn tone(&self, p: &Program, e: Option<&Obj>) {
-        let gl = &self.gl;
-        gl.uniform_1_i32(p.loc(gl, "u_tonemap").as_ref(), e.map_or(0, |e| e.pi(N::tonemap_mode)) as i32);
-        gl.uniform_1_f32(p.loc(gl, "u_white").as_ref(), e.map_or(1.0, |e| e.pf(N::tonemap_white)));
-        gl.uniform_1_f32(p.loc(gl, "u_exposure").as_ref(), e.map_or(1.0, |e| e.pf(N::tonemap_exposure)));
+    fn tone(&self, p: &Program, e: Option<&Obj>) {
+        p.i("u_tonemap", e.map_or(0, |e| e.pi(N::tonemap_mode)) as i32);
+        p.f("u_white", &[e.map_or(1.0, |e| e.pf(N::tonemap_white))]);
+        p.f("u_exposure", &[e.map_or(1.0, |e| e.pf(N::tonemap_exposure))]);
     }
 
-    /// `sun` is the light that casts shadows, if there is one.
-    /// Culling, blending, depth and stencil for a material.
-    unsafe fn state(&self, k: &Look, f: &Frame, flip: bool, thick: bool) {
-        let gl = &self.gl;
+    /// Culling, blending, depth and stencil for a material, and the mark it compares with.
+    fn state(&self, k: &Look, f: &Frame, flip: bool, thick: bool) -> (State, u32) {
         let (m, clear) = (&k.modes, k.clear);
         let cull = match (f.depth_only, thick, k.plain) {
             (true, true, _) => 2,
             (true, _, true) => 0,
             _ => m.cull,
         };
-        match cull {
-            2 => gl.disable(glow::CULL_FACE),
-            c => {
-                gl.enable(glow::CULL_FACE);
-                gl.cull_face(if (c == 1) != flip { glow::FRONT } else { glow::BACK });
-            }
-        }
-        if f.depth_only {
-            gl.disable(glow::BLEND);
-        } else if clear {
-            gl.enable(glow::BLEND);
-            match m.blend {
-                1 => gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE, glow::SRC_ALPHA, glow::ONE),
-                3 => gl.blend_func(glow::DST_COLOR, glow::ZERO),
-                _ => gl.blend_func_separate(
-                    glow::SRC_ALPHA,
-                    glow::ONE_MINUS_SRC_ALPHA,
-                    glow::ONE,
-                    glow::ONE_MINUS_SRC_ALPHA,
-                ),
-            }
-        } else {
-            gl.disable(glow::BLEND);
-        }
-        if m.depth_test {
-            gl.enable(glow::DEPTH_TEST);
-        } else {
-            gl.disable(glow::DEPTH_TEST);
-        }
-        gl.depth_mask(match m.depth_draw {
-            1 => true,
-            2 => false,
-            _ => !clear || f.depth_only || f.solid_parts,
-        });
-        match m.stencil.filter(|_| !f.depth_only) {
-            Some((read, write, ne, r)) => {
-                gl.enable(glow::STENCIL_TEST);
-                gl.stencil_func(if read && ne { glow::NOTEQUAL } else { glow::ALWAYS }, r, 0xFF);
-                gl.stencil_op(glow::KEEP, glow::KEEP, if write { glow::REPLACE } else { glow::KEEP });
-                gl.stencil_mask(0xFF);
-            }
-            None => gl.disable(glow::STENCIL_TEST),
-        }
+        let stencil = m.stencil.filter(|_| !f.depth_only);
+        let state = State {
+            input: Input::Mesh,
+            lines: false,
+            strip: false,
+            cull: match cull {
+                2 => Cull::Off,
+                c if (c == 1) != flip => Cull::Front,
+                _ => Cull::Back,
+            },
+            blend: match (clear && !f.depth_only, m.blend) {
+                (false, _) => Blend::Off,
+                (_, 1) => Blend::Add,
+                (_, 3) => Blend::Multiply,
+                _ => Blend::Mix,
+            },
+            depth: m.depth_test,
+            or_equal: !f.depth_only,
+            write: match m.depth_draw {
+                1 => true,
+                2 => false,
+                _ => !clear || f.depth_only || f.solid_parts,
+            },
+            color: !f.solid_parts,
+            stencil: stencil.map(|(read, write, differs, _)| (read && differs, write)),
+        };
+        (state, stencil.map_or(0, |s| s.3 as u32))
     }
     fn look(&self, d: &Draw) -> Rc<Look> {
         d.look
@@ -933,7 +853,7 @@ impl Renderer {
         let mut h = rustc_hash::FxHasher::default();
         d.mat.as_ref().map_or(0, |m| m.id).hash(&mut h);
         if let Some(q) = &d.sprite {
-            (q.tex.0.get(), q.mips, q.glyphs, m.unshaded, clear, billboard).hash(&mut h);
+            (q.tex.0, q.mips, q.glyphs, m.unshaded, clear, billboard).hash(&mut h);
             let o = &q.node;
             (o.pi(N::alpha_cut), o.pf(N::alpha_scissor_threshold).to_bits(), o.pi(N::texture_filter)).hash(&mut h);
         }
@@ -964,13 +884,10 @@ impl Renderer {
     /// Starts a run of draws that share everything in a `Frame`.
     fn begin_pass(&self) {
         self.scene.pass.set(self.scene.pass.get() + 1);
-        self.scene.state.set((0, false, false));
         self.scene.bound.set(0);
-        self.scene.program.set(None);
-        self.scene.mesh.set(None);
     }
-    unsafe fn draw(&self, d: &Draw, f: &Frame, lights: &[Light], sun: Option<usize>) {
-        let gl = &self.gl;
+    /// `sun` is the light that casts shadows, if there is one.
+    fn draw(&self, d: &Draw, f: &Frame, lights: &[Light], sun: Option<usize>) {
         let k = self.look(d);
         let (p, m, clear) = (&k.prog, &k.modes, k.clear);
         // Solid objects need no material to fill a depth buffer.
@@ -984,56 +901,47 @@ impl Renderer {
         if k.hidden || (f.depth_only && (!m.shadows || (clear && !k.half_solid))) {
             return;
         }
-        if self.scene.program.replace(Some(p.id)) != Some(p.id) {
-            gl.use_program(Some(p.id));
-        }
-        let l = |n| p.loc(gl, n);
         let flip = (d.xf.basis.determinant() < 0.0) != f.depth_only;
-        if self.scene.state.replace((k.key, flip, d.thick)) != (k.key, flip, d.thick) {
-            self.state(&k, f, flip, d.thick);
-        }
+        let (state, mark) = self.state(&k, f, flip, d.thick);
         let pass = self.scene.pass.get();
         if p.pass.replace(pass) != pass {
             p.mat.set(0);
             p.lit.borrow_mut().take();
-            gl.uniform_1_f32(l("TIME").as_ref(), tree().time.get() as f32);
-            gl.uniform_2_f32(l("u_view_size").as_ref(), f.size.0, f.size.1);
-            for (n, v) in [
-                ("u_view", f.view.to_gl()),
-                ("u_inv_view", f.inv.to_gl()),
-                ("u_facing", f.facing.to_gl()),
-                ("u_proj", f.proj.0),
-            ] {
-                gl.uniform_matrix_4_f32_slice(l(n).as_ref(), false, &v);
+            p.f("TIME", &[tree().time.get() as f32]);
+            p.f("u_view_size", &[f.size.0, f.size.1]);
+            p.f("u_view", &f.view.to_gl());
+            p.f("u_inv_view", &f.inv.to_gl());
+            p.f("u_facing", &f.facing.to_gl());
+            p.f("u_proj", &f.proj.0);
+            p.f("u_depth_bias", &[f.bias]);
+            if p.has("u_inv_proj") {
+                p.f("u_inv_proj", &f.proj.inverse().0);
             }
-            gl.uniform_1_f32(l("u_depth_bias").as_ref(), f.bias);
-            if let Some(u) = l("u_inv_proj") {
-                gl.uniform_matrix_4_f32_slice(Some(&u), false, &f.proj.inverse().0);
-            }
-            gl.uniform_1_i32(l("u_depth_only").as_ref(), (f.depth_only || f.solid_parts) as i32);
+            p.i("u_depth_only", (f.depth_only || f.solid_parts) as i32);
             self.tone(p, f.env.as_ref());
             self.fog(p, f, &k.custom);
             if !f.depth_only {
                 self.distant(p, f, lights, sun);
             }
         }
-        let [model, uneven, inst, tint] = &p.each;
-        gl.uniform_matrix_4_f32_slice(model.as_ref(), false, &d.xf.to_gl());
-        gl.uniform_1_i32(inst.as_ref(), matches!(d.shape, Shape::Many(..)) as i32);
-        if bare {
-            return self.shape(d, true);
-        }
         let s = [0, 1, 2].map(|i| d.xf.basis.col(i).length());
         let (small, large) = (s[0].min(s[1]).min(s[2]), s[0].max(s[1]).max(s[2]));
-        gl.uniform_1_i32(uneven.as_ref(), (small / large < 0.999) as i32);
-        gl.uniform_4_f32(tint.as_ref(), d.tint.r, d.tint.g, d.tint.b, d.tint.a);
+        let each = Each {
+            model: d.xf.to_gl(),
+            tint: [d.tint.r, d.tint.g, d.tint.b, d.tint.a],
+            inst: matches!(d.shape, Shape::Many(..)) as u32,
+            uneven: (small / large < 0.999) as u32,
+        };
+        if bare {
+            return self.shape(d, p, state, mark, &each);
+        }
         let fresh = p.mat.replace(k.key) != k.key;
         if fresh {
-            gl.uniform_1_i32(l("u_billboard").as_ref(), k.billboard);
-            gl.uniform_1_i32(l("u_keep_scale").as_ref(), k.keep as i32);
-            gl.uniform_1_i32(l("u_vertex_lit").as_ref(), k.vertex_lit.is_some() as i32);
-            gl.uniform_1_f32(l("u_vertex_rough").as_ref(), k.vertex_lit.unwrap_or(1.0));
-            gl.uniform_1_f32(l("u_grow").as_ref(), k.grow);
+            p.i("u_billboard", k.billboard);
+            p.i("u_keep_scale", k.keep as i32);
+            p.i("u_vertex_lit", k.vertex_lit.is_some() as i32);
+            p.f("u_vertex_rough", &[k.vertex_lit.unwrap_or(1.0)]);
+            p.f("u_grow", &[k.grow]);
             for (n, v) in [
                 ("u_unshaded", m.unshaded as i32),
                 ("u_opaque", !clear as i32),
@@ -1042,7 +950,7 @@ impl Renderer {
                 ("u_specular", m.specular),
                 ("u_sun", (sun.is_some() && !m.unshaded && !f.depth_only) as i32),
             ] {
-                gl.uniform_1_i32(l(n).as_ref(), v);
+                p.i(n, v);
             }
         }
         if !m.unshaded && !f.depth_only && !f.solid_parts {
@@ -1054,59 +962,51 @@ impl Renderer {
         }
         let bind = self.scene.bound.replace(k.key) != k.key;
         if fresh || bind {
+            let map = if f.depth_only { &self.scene.no_shadow } else { &self.scene.shadow };
+            let mut bound = vec![(map.color, COMPARE)];
             match (&k.custom, &d.mat) {
-                (Some(p), Some(m)) => self.params(p, m, 0),
-                _ => self.standard_params(p, d.mat.as_ref().filter(|m| m.is(N::BaseMaterial3D)), d, f, fresh),
+                (Some(p), Some(m)) => self.params(p, m, &mut bound),
+                _ => {
+                    self.standard_params(p, d.mat.as_ref().filter(|m| m.is(N::BaseMaterial3D)), d, f, fresh, &mut bound)
+                }
             }
+            self.gpu.textures(&bound);
         }
-
-        self.shape(d, false);
+        self.shape(d, p, state, mark, &each);
     }
-    /// Draws the triangles. With `bare` only positions matter.
-    unsafe fn shape(&self, d: &Draw, bare: bool) {
-        let gl = &self.gl;
-        if !bare {
-            gl.vertex_attrib_4_f32(3, 1.0, 1.0, 1.0, 1.0);
-            gl.vertex_attrib_3_f32(1, 0.0, 0.0, 1.0);
-            gl.vertex_attrib_4_f32(2, 1.0, 0.0, 0.0, 1.0);
-            gl.vertex_attrib_2_f32(5, 0.0, 0.0);
-        }
-        // Consecutive objects often share their mesh.
-        let bind = |v: glow::VertexArray| {
-            if self.scene.mesh.replace(Some(v)) != Some(v) {
-                gl.bind_vertex_array(Some(v));
-            }
-        };
+    fn shape(&self, d: &Draw, p: &Program, mut s: State, mark: u32, each: &Each) {
+        let each = bytes(std::slice::from_ref(each));
         match d.shape {
-            Shape::Mesh(v, n, lines, from) => {
-                gl.vertex_attrib_2_f32(4, 0.0, 0.0);
-                bind(v);
-                gl.draw_elements(if lines { glow::LINES } else { glow::TRIANGLES }, n, glow::UNSIGNED_INT, from);
+            Shape::Mesh(m, n, lines, from) => {
+                s.lines = lines;
+                self.gpu.draw_mesh((p, s, mark, each), m, (from as u32, n as u32), None);
             }
-            Shape::Many(v, n, k) => {
-                bind(v);
-                gl.draw_elements_instanced(glow::TRIANGLES, n, glow::UNSIGNED_INT, 0, k);
+            Shape::Many(m, n, own, k) => {
+                self.gpu.draw_mesh((p, s, mark, each), m, (0, n as u32), Some((own, k as u32)));
             }
             Shape::Quad(..) => {
-                bind(self.scene.quad);
-                gl.draw_arrays(glow::TRIANGLE_STRIP, d.quad, 4);
+                if let Some((v, n)) = self.scene.quads.get() {
+                    s.strip = true;
+                    self.gpu.draw_quad((p, s, mark, each), v, n, d.quad);
+                }
             }
         }
     }
-    unsafe fn fog(&self, p: &Program, f: &Frame, custom: &Option<Rc<Program>>) {
-        let gl = &self.gl;
+    fn fog(&self, p: &Program, f: &Frame, custom: &Option<Rc<Program>>) {
         let on = f.env.as_ref().filter(|e| e.pb(N::fog_enabled) && !custom.as_ref().is_some_and(|c| c.modes.unshaded));
-        gl.uniform_1_i32(p.loc(gl, "u_fog_on").as_ref(), on.is_some() as i32);
+        p.i("u_fog_on", on.is_some() as i32);
         if let Some(e) = on {
             let c = e.p(N::fog_light_color).color().to_linear();
             let k = e.pf(N::fog_light_energy);
-            gl.uniform_4_f32(p.loc(gl, "u_fog").as_ref(), c.r * k, c.g * k, c.b * k, e.pf(N::fog_density));
-            gl.uniform_4_f32(
-                p.loc(gl, "u_fog_depth").as_ref(),
-                e.pf(N::fog_depth_begin),
-                e.pf(N::fog_depth_end),
-                e.pf(N::fog_depth_curve),
-                (e.pi(N::fog_mode) == 1) as i32 as f32,
+            p.f("u_fog", &[c.r * k, c.g * k, c.b * k, e.pf(N::fog_density)]);
+            p.f(
+                "u_fog_depth",
+                &[
+                    e.pf(N::fog_depth_begin),
+                    e.pf(N::fog_depth_end),
+                    e.pf(N::fog_depth_curve),
+                    (e.pi(N::fog_mode) == 1) as i32 as f32,
+                ],
             );
         }
         let a = f.env.as_ref().map_or([0.0; 3], |e| {
@@ -1120,16 +1020,24 @@ impl Renderer {
                 [0.0; 3]
             }
         });
-        gl.uniform_4_f32(p.loc(gl, "u_ambient").as_ref(), a[0], a[1], a[2], 1.0);
+        p.f("u_ambient", &[a[0], a[1], a[2], 1.0]);
     }
-    unsafe fn standard_params(&self, p: &Program, s: Option<&Obj>, d: &Draw, fr: &Frame, fresh: bool) {
+    fn standard_params(
+        &self,
+        p: &Program,
+        s: Option<&Obj>,
+        d: &Draw,
+        fr: &Frame,
+        fresh: bool,
+        bound: &mut Vec<(Texture, Sampler)>,
+    ) {
         if fresh {
             self.standard_uniforms(p, s, d, fr);
         }
         let sp = d.sprite.as_ref();
         let filt = s.map(|s| s.pi(N::texture_filter)).or(sp.map(|s| s.node.pi(N::texture_filter))).unwrap_or(3);
         let rep = s.map_or(sp.is_none(), |s| s.pb(N::texture_repeat));
-        for (k, q) in p.samplers.iter().enumerate() {
+        for q in &p.samplers {
             let t = match q.name.as_str() {
                 "t_albedo" => N::albedo_texture,
                 "t_metal" => N::metallic_texture,
@@ -1143,21 +1051,18 @@ impl Renderer {
             };
             let (tex, mips) = r.unwrap_or((if t == N::emission_texture { self.black } else { self.white }, false));
             let glyph = sp.is_some_and(|x| x.glyphs);
-            self.bind(k as u32, tex, self.sampler(filt & 1 == 1 || glyph, filt >= 2 && mips, rep));
-            self.gl.uniform_1_i32(q.loc.as_ref(), k as i32);
+            bound.push((tex, sampler(filt & 1 == 1 || glyph, filt >= 2 && mips, rep)));
         }
     }
-    unsafe fn standard_uniforms(&self, p: &Program, s: Option<&Obj>, d: &Draw, fr: &Frame) {
-        let gl = &self.gl;
-        let u = |n: &str| p.uniforms.get(n).map(|u| u.loc);
-        let f = |n: &str, v: f32| gl.uniform_1_f32(u(n).as_ref(), v);
-        let i = |n: &str, v: bool| gl.uniform_1_i32(u(n).as_ref(), v as i32);
+    fn standard_uniforms(&self, p: &Program, s: Option<&Obj>, d: &Draw, fr: &Frame) {
+        let f = |n: &str, v: f32| p.f(n, &[v]);
+        let i = |n: &str, v: bool| p.i(n, v as i32);
         let sp = d.sprite.as_ref();
         // A mesh without a material gets the engine's default grey one.
         let bare = s.is_none() && sp.is_none();
         let grey = Color::new(0.6, 0.6, 0.6, 1.0);
         let c = s.map_or(if bare { grey } else { Color::WHITE }, |s| s.p(N::albedo_color).color());
-        gl.uniform_4_f32(u("m_albedo").as_ref(), c.r, c.g, c.b, c.a);
+        p.f("m_albedo", &[c.r, c.g, c.b, c.a]);
         let pf = |n, x: f32| s.map_or(x, |s| s.pf(n));
         i("m_vcol", sp.is_some() || s.is_some_and(|s| s.pb(N::vertex_color_use_as_albedo)));
         f("m_metal", pf(N::metallic, if bare { 0.2 } else { 0.0 }));
@@ -1166,15 +1071,15 @@ impl Renderer {
         i("m_emit_on", s.is_some_and(|s| s.pb(N::emission_enabled)));
         i("m_emit_mul", s.is_some_and(|s| s.pi(N::emission_operator) == 1));
         let e = s.map_or(Color::default(), |s| s.p(N::emission).color());
-        gl.uniform_3_f32(u("m_emit").as_ref(), e.r, e.g, e.b);
+        p.f("m_emit", &[e.r, e.g, e.b]);
         f("m_emit_energy", pf(N::emission_energy_multiplier, 1.0));
         let nmap = s.filter(|s| s.pb(N::normal_enabled)).and_then(|s| s.po(N::normal_texture));
         i("m_normal_on", nmap.is_some());
         f("m_normal_scale", pf(N::normal_scale, 1.0));
         let v3 = |n, x: f32| s.map_or(Vector3::splat(x), |s| s.p(n).vec3());
         let (a, b) = (v3(N::uv1_scale, 1.0), v3(N::uv1_offset, 0.0));
-        gl.uniform_3_f32(u("m_uv_scale").as_ref(), a.x, a.y, a.z);
-        gl.uniform_3_f32(u("m_uv_offset").as_ref(), b.x, b.y, b.z);
+        p.f("m_uv_scale", &[a.x, a.y, a.z]);
+        p.f("m_uv_offset", &[b.x, b.y, b.z]);
         i("m_tri", s.is_some_and(|s| s.pb(N::uv1_triplanar)));
         i("m_tri_world", s.is_some_and(|s| s.pb(N::uv1_world_triplanar)));
         f("m_tri_sharp", pf(N::uv1_triplanar_sharpness, 1.0));
@@ -1207,7 +1112,7 @@ impl Renderer {
             } else {
                 std::array::from_fn(|j| (j as i64 == k) as i32 as f32)
             };
-            gl.uniform_4_f32(u(n).as_ref(), v[0], v[1], v[2], if k == 4 && on { 0.0 } else { v[3] });
+            p.f(n, &[v[0], v[1], v[2], if k == 4 && on { 0.0 } else { v[3] }]);
         }
     }
     /// Chooses an object's lights as the engine does: the best few of each kind, ranked by distance over
@@ -1243,16 +1148,14 @@ impl Renderer {
         used
     }
     /// The lamps chosen for one object.
-    unsafe fn lamps(&self, p: &Program, d: &Draw, f: &Frame, lights: &[Light]) {
-        let gl = &self.gl;
-        let l = |n| p.loc(gl, n);
+    fn lamps(&self, p: &Program, d: &Draw, f: &Frame, lights: &[Light]) {
         let lit = d.lit.as_deref().map_or(&[][..], |l| l);
         for (kind, names) in [
             (1u8, ["u_omni_n", "u_omni_pos", "u_omni_col", "u_omni_ext"]),
             (2, ["u_spot_n", "u_spot_pos", "u_spot_col", "u_spot_ext"]),
         ] {
             let s: Vec<&Light> = lights.iter().filter(|x| x.kind == kind && x.on && lit.contains(&x.id)).collect();
-            gl.uniform_1_i32(l(names[0]).as_ref(), s.len() as i32);
+            p.i(names[0], s.len() as i32);
             if s.is_empty() {
                 continue;
             }
@@ -1265,33 +1168,29 @@ impl Renderer {
                 let q = f.view.basis.xform(x.dir);
                 g.extend([q.x, q.y, q.z, x.cone]);
             }
-            gl.uniform_4_f32_slice(l(names[1]).as_ref(), &a);
-            gl.uniform_4_f32_slice(l(names[2]).as_ref(), &b);
-            gl.uniform_2_f32_slice(l(names[3]).as_ref(), &e);
+            p.f(names[1], &a);
+            p.f(names[2], &b);
+            p.f(names[3], &e);
             if kind == 2 {
-                gl.uniform_4_f32_slice(l("u_spot_dir").as_ref(), &g);
+                p.f("u_spot_dir", &g);
             }
         }
     }
     /// Lights without a position: the shadowed one and the plain ones.
-    unsafe fn distant(&self, p: &Program, f: &Frame, lights: &[Light], sun: Option<usize>) {
-        let gl = &self.gl;
-        let l = |n| p.loc(gl, n);
+    fn distant(&self, p: &Program, f: &Frame, lights: &[Light], sun: Option<usize>) {
         if let Some(s) = sun.map(|i| &lights[i]) {
             let v = f.view.basis.xform(s.dir);
-            gl.uniform_4_f32(l("u_sun_dir").as_ref(), v.x, v.y, v.z, 0.0);
-            gl.uniform_4_f32(l("u_sun_col").as_ref(), s.col.x, s.col.y, s.col.z, s.spec);
-            gl.uniform_1_f32(l("u_shadow_opacity").as_ref(), s.shadow.unwrap_or(1.0));
+            p.f("u_sun_dir", &[v.x, v.y, v.z, 0.0]);
+            p.f("u_sun_col", &[s.col.x, s.col.y, s.col.z, s.spec]);
+            p.f("u_shadow_opacity", &[s.shadow.unwrap_or(1.0)]);
             if let Some(s) = &f.shadow {
-                gl.uniform_matrix_4_f32_slice(l("u_shadow[0]").as_ref(), false, bytes_f32(&s.mat));
-                gl.uniform_4_f32_slice(l("u_shadow_bias").as_ref(), &s.bias);
-                gl.uniform_4_f32_slice(l("u_shadow_split").as_ref(), &s.split);
-                gl.uniform_1_i32(l("u_shadow_n").as_ref(), s.n);
-                gl.uniform_2_f32(l("u_shadow_fade").as_ref(), s.fade[0], s.fade[1]);
+                p.f("u_shadow", bytes_f32(&s.mat));
+                p.f("u_shadow_bias", &s.bias);
+                p.f("u_shadow_split", &s.split);
+                p.i("u_shadow_n", s.n);
+                p.f("u_shadow_fade", &[s.fade[0], s.fade[1]]);
             }
-            self.bind(14, self.scene.shadow.1, self.compare);
         }
-        gl.uniform_1_i32(l("u_shadow_map").as_ref(), 14);
         let (mut a, mut b) = (vec![], vec![]);
         for (i, x) in lights.iter().enumerate() {
             if x.kind == 0 && Some(i) != sun && a.len() < 16 {
@@ -1300,12 +1199,21 @@ impl Renderer {
                 b.extend([x.col.x, x.col.y, x.col.z, x.spec]);
             }
         }
-        gl.uniform_1_i32(l("u_dir_n").as_ref(), a.len() as i32 / 4);
+        p.i("u_dir_n", a.len() as i32 / 4);
         if !a.is_empty() {
-            gl.uniform_4_f32_slice(l("u_dir_dir").as_ref(), &a);
-            gl.uniform_4_f32_slice(l("u_dir_col").as_ref(), &b);
+            p.f("u_dir_dir", &a);
+            p.f("u_dir_col", &b);
         }
     }
+}
+/// What a shader is handed for every draw, laid out as its `Each`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Each {
+    model: [f32; 16],
+    tint: [f32; 4],
+    inst: u32,
+    uneven: u32,
 }
 /// What a lit surface needs to look itself up in the shadow map.
 struct Sun {
